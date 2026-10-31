@@ -88,7 +88,10 @@ A root-owned snapshot and explicit original module backup live under
 `/var/lib/sm750-motion-reuse`. Artifact registrations go to the original
 desktop user's persistent Codex temporary-artifact registry. One systemd
 worker, `sm750-motion-reuse-logout.service`, waits for the original desktop to
-end. If a replacement user session is already present it defers activation.
+end. An inactive session in logind’s `closing` state counts as logged out, even
+when background processes keep its session scope alive. If a replacement user
+session is already present it defers activation. Shutdown/startup states also
+defer activation rather than restarting the display manager.
 Otherwise it reloads at the greeter and verifies the candidate identity,
 enabled option and hidden engine check. Failed activation restores the
 explicit original backup. A new user session prevents disruptive rollback.
@@ -96,6 +99,14 @@ explicit original backup. A new user session prevents disruptive rollback.
 Log out when convenient and wait for the login screen to return. The snapshot's
 `status.json` and the service journal record activation or rollback. Retain the
 snapshot while the deployed candidate depends on its backup.
+
+If an older waiting installer needs replacement, `--rearm ROOT_SNAPSHOT --uid UID
+--session DESKTOP_SESSION` retains its verified candidate and original backup,
+snapshots the corrected installer and waits for the specified desktop to end.
+`--logged-out` additionally requires no active graphical user session and can
+use an existing logout window. Rearming stops only the matching pending
+installer service. It does not stop the display manager until the activation
+worker has independently verified that the desktop is gone.
 
 ## Work log: 31 October 2026
 
@@ -110,3 +121,10 @@ snapshot while the deployed candidate depends on its backup.
   each dithered build.
 - Deployment remains gated on offline checks; hardware behavior is verified
   only when the user deliberately logs out and activation runs.
+
+- Follow-up: a logged-out session remained `closing` due to background tasks,
+  so the original installer never reached activation. Corrected detection to
+  accept inactive closing sessions, ignore them when checking for replacement
+  desktops, and refuse display reload during shutdown. Thirteen installer
+  regression cases cover these conditions and safe rearming with the original
+  root-owned backup. Driver code and the validated candidate are unchanged.

@@ -49,10 +49,17 @@ def write_json(path, value, purpose):
 
 def session_properties(session):
     result = run("loginctl", "show-session", session, "-p", "User", "-p", "Seat",
-                 "-p", "Class", "-p", "Type", check=False)
+                 "-p", "Class", "-p", "Type", "-p", "State", "-p", "Active", check=False)
     if result.returncode:
         return None
     return dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+
+
+def session_has_desktop(properties):
+    # A closing logind session may remain for hours because background tasks
+    # survive logout. It is no longer a desktop once logind marks it inactive.
+    return properties is not None and not (
+        properties.get("State") == "closing" and properties.get("Active") == "no")
 
 
 def desktop_sessions():
@@ -61,7 +68,7 @@ def desktop_sessions():
         fields = line.split()
         if fields:
             properties = session_properties(fields[0])
-            if properties and properties.get("Seat") == "seat0" and properties.get("Class") == "user":
+            if session_has_desktop(properties) and properties.get("Seat") == "seat0" and properties.get("Class") == "user":
                 sessions.append(fields[0])
     return sessions
 
@@ -237,10 +244,14 @@ def activate(stage):
     metadata = json.loads(stage.joinpath("metadata.json").read_text())
     if os.uname().release != metadata["kernel"]:
         raise RuntimeError("Kernel changed; refusing activation")
-    while session_properties(metadata["session"]) is not None:
+    while session_has_desktop(session_properties(metadata["session"])):
         time.sleep(2)
     if desktop_sessions():
         status(stage, "deferred", "A replacement desktop session is present; leaving it untouched")
+        return
+    manager_state = run("systemctl", "show", "--property=SystemState", "--value").stdout.strip()
+    if manager_state not in ("running", "degraded"):
+        status(stage, "deferred", "System is not running normally; refusing display reload during shutdown/startup")
         return
     device = device_path()
     if device.name != metadata["device"]:
@@ -278,20 +289,92 @@ def activate(stage):
         raise
 
 
+def rearm_preflight(stage, uid, session, logged_out=False):
+    metadata = json.loads(stage.joinpath("metadata.json").read_text())
+    if json.loads(stage.joinpath("status.json").read_text())["state"] not in ("armed", "deferred"):
+        raise RuntimeError("Only a waiting activation can be rearmed")
+    properties = session_properties(session)
+    if (metadata["kernel"] != os.uname().release or metadata["uid"] != uid or
+            (not logged_out and not session_has_desktop(properties)) or
+            (properties is not None and (properties.get("User") != str(uid) or
+             properties.get("Seat") != "seat0" or properties.get("Class") != "user" or
+             properties.get("Type") not in ("x11", "wayland")))):
+        raise RuntimeError("Rearm requires the same kernel/user and the current graphical session")
+    if logged_out and desktop_sessions():
+        raise RuntimeError("A desktop is still present; refusing immediate activation")
+    if Path("/sys/module", MODULE, "srcversion").read_text().strip() != metadata["original_srcversion"]:
+        raise RuntimeError("The loaded driver changed; refusing to replace pending activation")
+    if run("modinfo", "-F", "srcversion", metadata["installed"]).stdout.strip() != metadata["candidate_srcversion"]:
+        raise RuntimeError("Installed module is not the previously validated candidate")
+    if hashlib.sha256(stage.joinpath("candidate.ko").read_bytes()).hexdigest() != metadata["candidate_sha256"]:
+        raise RuntimeError("Staged candidate changed")
+    for name in ("candidate.ko", "original-module", "metadata.json"):
+        path = stage / name
+        if path.is_symlink() or not path.is_file() or path.stat().st_uid != 0 or path.stat().st_mode & 0o022:
+            raise RuntimeError("Rearm requires the immutable root-owned candidate and original backup")
+    return metadata
+
+
+def stop_waiting_worker(stage):
+    state = run("systemctl", "show", UNIT + ".service", "--property=ActiveState", "--value").stdout.strip()
+    if state in ("active", "activating"):
+        command = run("systemctl", "show", UNIT + ".service", "--property=ExecStart", "--value").stdout
+        if str(stage) not in command:
+            raise RuntimeError("A different activation worker is pending")
+        # Only the waiting installer is stopped; display-manager stays running.
+        run("systemctl", "stop", UNIT + ".service")
+    run("systemctl", "reset-failed", UNIT + ".service", check=False)
+
+
+def rearm(old_stage, uid, session, logged_out=False):
+    metadata = rearm_preflight(old_stage, uid, session, logged_out)
+    stage = ROOT / datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
+    register(stage, "Updated logout detector snapshot retaining the previously verified original backup", kind="directory")
+    stage.mkdir(mode=0o700)
+    for source, name in ((old_stage / "candidate.ko", "candidate.ko"),
+                         (old_stage / "original-module", "original-module"),
+                         (Path(__file__), "installer.py")):
+        destination = stage / name
+        register(destination, "Root-owned " + name + " for corrected logout activation")
+        shutil.copy2(source, destination)
+        os.chmod(destination, 0o600)
+    # Preserve current values, including any intentional runtime batch changes.
+    supported = {line.split(":", 1)[0] for line in run("modinfo", "-F", "parm", str(stage / "candidate.ko")).stdout.splitlines()}
+    parameters = []
+    for parameter in sorted(Path("/sys/module", MODULE, "parameters").iterdir()):
+        value = parameter.read_text().strip()
+        if parameter.name not in supported:
+            raise RuntimeError("Candidate does not preserve loaded parameter " + parameter.name)
+        if value != "(null)" and parameter.name != "motion_reuse":
+            parameters.append(parameter.name + "=" + value)
+    metadata.update(session=session, parameters=parameters, rearmed_from=str(old_stage))
+    write_json(stage / "metadata.json", metadata, "Current desktop identity and preserved original rollback identity")
+    status(old_stage, "superseded", "Closing-session detection corrected; replacement snapshot: " + str(stage))
+    status(stage, "armed", "Waiting for logout of the current desktop; background closing sessions are ignored")
+    run("systemd-run", "--unit=" + UNIT, "--collect", "--no-block", "--property=Type=oneshot",
+        "--property=TimeoutStartSec=infinity", sys.executable, str(stage / "installer.py"), "--activate", str(stage))
+    print("Activation snapshot:", stage)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--arm", type=Path, metavar="VALIDATED_CANDIDATE")
+    group.add_argument("--rearm", type=Path, metavar="EXISTING_ROOT_OWNED_SNAPSHOT")
     group.add_argument("--activate", type=Path, metavar="ROOT_OWNED_SNAPSHOT")
     parser.add_argument("--uid", type=int)
     parser.add_argument("--session")
     parser.add_argument("--sha256")
+    parser.add_argument("--logged-out", action="store_true",
+                        help="With --rearm, require no active desktop and use the current logout window")
     args = parser.parse_args()
     if os.geteuid() != 0:
         parser.error("Run --arm through pkexec or sudo; the activation worker is root-owned")
-    if args.arm:
-        if args.uid is None or args.uid <= 0 or not args.session or not args.sha256:
-            parser.error("--arm requires a desktop --uid, --session and --sha256")
+    if args.logged_out and not args.rearm:
+        parser.error("--logged-out requires --rearm")
+    if args.arm or args.rearm:
+        if args.uid is None or args.uid <= 0 or not args.session or (args.arm and not args.sha256):
+            parser.error("--arm/--rearm requires a desktop --uid and --session; --arm also requires --sha256")
         caller = os.environ.get("PKEXEC_UID", os.environ.get("SUDO_UID"))
         if caller is not None and int(caller) != args.uid:
             parser.error("Desktop UID must match the original invoking user")
@@ -305,11 +388,19 @@ def main():
     REGISTRY = Path(pwd.getpwuid(uid).pw_dir) / ".local/state/codex-temp-registry.jsonl"
     if not REGISTRY.is_file():
         parser.error("The original user's persistent temporary-artifact registry must exist")
+    if args.rearm:
+        stage = args.rearm.resolve()
+        if not stage.is_relative_to(ROOT) or stage.stat().st_uid != 0 or stage.stat().st_mode & 0o022:
+            parser.error("Rearm requires an existing root-owned deployment snapshot")
+        rearm_preflight(stage, args.uid, args.session, args.logged_out)
+        stop_waiting_worker(stage)
     register(LOCK, "Serialize logout installer and activation workers")
     with LOCK.open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | (fcntl.LOCK_NB if args.arm else 0))
+        fcntl.flock(lock, fcntl.LOCK_EX | (fcntl.LOCK_NB if args.arm or args.rearm else 0))
         if args.arm:
             arm(args.arm.resolve(), args.uid, args.session, args.sha256)
+        elif args.rearm:
+            rearm(stage, args.uid, args.session, args.logged_out)
         else:
             activate(stage)
 
