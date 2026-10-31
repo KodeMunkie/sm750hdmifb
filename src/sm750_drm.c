@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0
 #include <linux/aperture.h>
+#include <linux/atomic.h>
+#include <linux/jiffies.h>
+#include <linux/sysfs.h>
 #include <linux/completion.h>
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
@@ -53,6 +56,8 @@
 #include "ddk750_reg.h"
 #include "sii902x.h"
 #include "sm750_dither.h"
+#include "sm750_motion.h"
+#include "sm750_de_regs.h"
 #include "sm750_drm_mode.h"
 
 /* DRM renamed the atomic transaction object in Linux 7.2. */
@@ -192,6 +197,13 @@ static bool async_updates = SM750_DRM_DEFAULT_ASYNC_UPDATES;
 static bool backbuffer_staging = true;
 static unsigned int dma_batch_rows = 16;
 static bool staging_timing;
+#ifndef SM750_DRM_DEFAULT_MOTION_REUSE
+#define SM750_DRM_DEFAULT_MOTION_REUSE 0
+#endif
+static bool motion_reuse = SM750_DRM_DEFAULT_MOTION_REUSE;
+module_param(motion_reuse, bool, 0644);
+MODULE_PARM_DESC(motion_reuse,
+	"Approximate verified motion with VRAM copies; exact after 150 ms (default off)");
 static unsigned int shadow_dma_min_bytes = 4096;
 module_param(scanout_format, charp, 0444);
 module_param(dither_green_gain, uint, 0444);
@@ -234,6 +246,20 @@ MODULE_PARM_DESC(backbuffer_staging,
 MODULE_PARM_DESC(shadow_dma_min_bytes,
 	"Minimum aligned shadow span for DMA (default 4096 bytes)");
 
+struct sm750_motion_state {
+	u32 *source;
+	u16 *output;
+	u16 *allocated_output;
+	u8 *needed;
+	struct sm750_motion_plan *plan;
+	struct delayed_work refine_work;
+	unsigned long deadline;
+	u64 cursor;
+	int dx, dy, remainder;
+	bool initialized, tested, failed, blocked, dirty;
+	atomic64_t reused_pixels, uploaded_bytes, refinements, fallbacks;
+};
+
 struct sm750_drm_device {
 	struct drm_device drm;
 	struct pci_dev *pdev;
@@ -246,6 +272,8 @@ struct sm750_drm_device {
 	struct mutex async_lock;
 	struct workqueue_struct *shadow_workqueue;
 	struct work_struct shadow_work;
+	struct sm750_motion_state motion;
+	atomic64_t motion_cursor;
 	struct hrtimer vblank_timer;
 	spinlock_t vblank_lock;
 	void __iomem *regs;
@@ -1557,10 +1585,11 @@ static void sm750_shadow_upload_one(struct sm750_drm_device *sdev,
 		IS_ALIGNED(destination, sizeof(u32)) &&
 		IS_ALIGNED(size, sizeof(u32));
 
-	if (!size)
+	if (!size || READ_ONCE(sdev->motion.blocked))
 		return;
 	if (size > sdev->vram_size || destination > sdev->vram_size - size)
 		return;
+	atomic64_add(size, &sdev->motion.uploaded_bytes);
 	sdev->shadow_write_pending = true;
 
 	if (dma_eligible && sdev->dma_pending_size) {
@@ -2441,6 +2470,8 @@ static void sm750_damage_add_bounded(struct drm_rect *rects,
 	*count = 1;
 }
 
+#include "sm750_motion_impl.h"
+
 static void sm750_async_copy_rect_locked(struct sm750_drm_device *sdev,
 					 const struct iosys_map *src,
 					 unsigned int source_pitch,
@@ -2521,6 +2552,10 @@ static void sm750_async_shadow_work(struct work_struct *work)
 		mutex_unlock(&sdev->async_lock);
 
 		mutex_lock(&sdev->shadow_lock);
+		if (sm750_motion_frame(sdev)) {
+			mutex_unlock(&sdev->shadow_lock);
+			continue;
+		}
 		staged = sm750_begin_staged_frame(sdev, rects, count);
 		for (i = 0; i < count; i++)
 			sm750_shadow_source_rect_locked(sdev, NULL,
@@ -2591,7 +2626,12 @@ static void sm750_async_quiesce(struct sm750_drm_device *sdev)
 	sdev->async_source_valid = false;
 	sdev->async_damage_count = 0;
 	mutex_unlock(&sdev->async_lock);
+	/* The running worker may rearm refinement as it finishes a copied frame. */
 	cancel_work_sync(&sdev->shadow_work);
+	cancel_delayed_work_sync(&sdev->motion.refine_work);
+	sdev->motion.dirty = false;
+	sdev->motion.tested = false;
+	sdev->motion.dx = sdev->motion.dy = sdev->motion.remainder = 0;
 }
 
 static void sm750_cursor_disable_locked(struct sm750_drm_device *sdev)
@@ -2780,10 +2820,12 @@ static void sm750_cursor_atomic_update(struct drm_plane *plane,
 	u32 location = 0;
 
 	mutex_lock(&sdev->cursor_lock);
-	if (!state || !state->fb || !state->visible) {
+	if (READ_ONCE(sdev->motion.blocked) || !state || !state->fb || !state->visible) {
 		sm750_cursor_disable_locked(sdev);
 		goto unlock;
 	}
+	atomic64_set(&sdev->motion_cursor,
+		((u64)(u32)state->dst.x1 << 32) | (u32)state->dst.y1);
 	shadow = to_drm_shadow_plane_state(state);
 	source = &shadow->data[0];
 	if (iosys_map_is_null(source)) {
@@ -3083,6 +3125,23 @@ static void sm750_pipe_enable(struct drm_simple_display_pipe *pipe,
 	mutex_unlock(&sdev->mode_lock);
 	if (!ret) {
 		sdev->backbuffer_ready = sdev->backbuffer_available;
+		if (READ_ONCE(motion_reuse) && sdev->rgb565 && double_shadow &&
+		    sdev->shadow_workqueue && sdev->backbuffer_ready &&
+		    !sdev->motion.failed && sm750_get_chip_type() != SM750LE) {
+			mutex_lock(&sdev->shadow_lock);
+			sm750_shadow_finish_uploads(sdev);
+			ret = sm750_motion_selftest(sdev);
+			if (ret) {
+				sdev->motion.failed = true;
+				atomic64_inc(&sdev->motion.fallbacks);
+				drm_warn(&sdev->drm, "motion reuse offscreen check failed (%d)\n", ret);
+				if (!sm750_motion_recover(sdev)) {
+					mutex_unlock(&sdev->shadow_lock);
+					goto fail;
+				}
+			}
+			mutex_unlock(&sdev->shadow_lock);
+		}
 		if (sdev->backbuffer_ready)
 			drm_info(&sdev->drm,
 				 "full-frame backbuffer staging enabled (%u bytes per buffer)\n",
@@ -3292,6 +3351,16 @@ static int sm750_hw_init(struct sm750_drm_device *sdev, bool reset_memory)
 	if (!sdev->vram_size || sdev->vram_size > pci_resource_len(sdev->pdev, 0))
 		return -ENODEV;
 	ddk750_init_hw(&init);
+	sdev->motion.initialized = false;
+	sdev->motion.tested = false;
+	if (sdev->motion.blocked) {
+		mutex_lock(&sdev->shadow_lock);
+		if (!sm750_motion_recover(sdev)) {
+			mutex_unlock(&sdev->shadow_lock);
+			return -EIO;
+		}
+		mutex_unlock(&sdev->shadow_lock);
+	}
 
 	value = peek32(MISC_CTRL) | MISC_CTRL_DAC_POWER_OFF;
 	poke32(MISC_CTRL, value);
@@ -3469,6 +3538,15 @@ static int sm750_pci_probe(struct pci_dev *pdev,
 	mutex_init(&sdev->cursor_lock);
 	mutex_init(&sdev->async_lock);
 	INIT_WORK(&sdev->shadow_work, sm750_async_shadow_work);
+	INIT_DELAYED_WORK(&sdev->motion.refine_work, sm750_motion_refine_work);
+	atomic64_set(&sdev->motion_cursor, 0);
+	atomic64_set(&sdev->motion.reused_pixels, 0);
+	atomic64_set(&sdev->motion.uploaded_bytes, 0);
+	atomic64_set(&sdev->motion.refinements, 0);
+	atomic64_set(&sdev->motion.fallbacks, 0);
+	ret = devm_add_action_or_reset(&pdev->dev, sm750_motion_free, sdev);
+	if (ret)
+		return ret;
 	spin_lock_init(&sdev->vblank_lock);
 	hrtimer_setup(&sdev->vblank_timer, sm750_vblank_timer_fn,
 		      CLOCK_MONOTONIC, HRTIMER_MODE_REL);
@@ -3638,6 +3716,9 @@ static int sm750_pci_probe(struct pci_dev *pdev,
 		return ret;
 
 	pci_set_drvdata(pdev, sdev);
+	ret = devm_device_add_group(&pdev->dev, &sm750_motion_group);
+	if (ret)
+		return ret;
 	ret = drm_dev_register(&sdev->drm, 0);
 	if (ret)
 		return ret;

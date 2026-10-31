@@ -276,6 +276,7 @@ reload guidance is in [Testing and recovery](docs/TESTING.md).
 - [Modes and clock risks](docs/MODES.md)
 - [Provenance and licensing audit](docs/PROVENANCE.md)
 - [Testing and recovery](docs/TESTING.md)
+- [Optional approximate motion reuse](docs/MOTION-REUSE.md)
 - [Manual CI build](https://github.com/KodeMunkie/sm750hdmifb/actions/workflows/build.yml)
 
 The official SM750 specification is known to be wrong for at least one

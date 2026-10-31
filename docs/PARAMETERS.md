@@ -1,7 +1,8 @@
 <!-- SPDX-License-Identifier: GPL-2.0-only -->
 # Module parameters
 
-Parameters are read when `sm750hdmidrm` loads and cannot be changed at runtime.
+Most parameters are read when `sm750hdmidrm` loads. Entries explicitly marked
+writable can also be changed through the module parameter files in sysfs.
 Use `sm750hdmidrm.name=value` on the kernel command line or an `options
 sm750hdmidrm ...` line in `/etc/modprobe.d/`. Runtime parameters override
 build-time defaults.
@@ -17,6 +18,7 @@ build-time defaults.
 | `sharpen` | `0` | Apply fixed 8% sharpening after horizontal soft scaling. |
 | `double_shadow` | `0` | Snapshot source rows and trim update regions to pixels that really changed. |
 | `disable_hardware_cursor` | `0` | Set to `1` to use a software-rendered cursor instead of the 64x64 hardware plane. |
+| `motion_reuse` | `0` | Writable through sysfs. Approximate verified movement using internal VRAM copies, followed by exact refinement after 150 ms of no successful motion copy. Requires RGB565, async updates, snapshots and a backbuffer; see [motion reuse](MOTION-REUSE.md). |
 | `async_updates` | `1` | Copy reported changed regions into a latest-frame mailbox and perform scaling, dithering and VRAM upload on a dedicated worker. Set to `0` to restore synchronous updates for diagnosis. |
 | `enable_dma` | `1` | Use optimized eight-row DMA1 uploads. Set to `0` to force write-combined CPU uploads. |
 | `dma_batch_rows` | `16` | Writable through sysfs. Sampled once per update, clamped to 1–128 rows. Two staging buffers reserve 512 KiB each to support runtime comparisons. |

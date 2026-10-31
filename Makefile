@@ -9,10 +9,10 @@ all:
 clean:
 	$(MAKE) -C $(KDIR) M=$(CURDIR)/src clean
 	$(RM) tests/check-vblank tests/test-bbdither-rgb565 \
-		tests/test-scale-optimizations
+		tests/test-scale-optimizations tests/test-motion-planner
 
 check: all tests/check-vblank tests/test-bbdither-rgb565 \
-		tests/test-scale-optimizations
+		tests/test-scale-optimizations tests/test-motion-planner
 	./tests/check-drm-module.sh src/sm750hdmidrm.ko
 	./tests/check-drm-policy.sh
 	./tests/check-drm-xorg-config.sh
@@ -29,6 +29,10 @@ check: all tests/check-vblank tests/test-bbdither-rgb565 \
 	python3 tests/test-vblank-timer.py
 	./tests/test-bbdither-rgb565
 	./tests/test-scale-optimizations
+	./tests/test-motion-planner
+	python3 tests/test-motion-runtime.py
+	python3 tests/test-motion-engine.py
+	python3 tests/test-logout-installer.py
 	python3 tests/test-staging-results.py
 
 check-all-kernels:
@@ -43,6 +47,9 @@ tests/check-vblank: tests/check-vblank.c
 
 tests/test-bbdither-rgb565: tests/test-bbdither-rgb565.c tools/bbdither-rgb565.c tools/bbdither-rgb565.h
 	$(CC) -O3 -Wall -Wextra -Werror -Itools -o $@ tests/test-bbdither-rgb565.c tools/bbdither-rgb565.c
+
+tests/test-motion-planner: tests/test-motion-planner.c src/sm750_motion.h
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -o $@ $<
 
 tests/test-scale-optimizations: tests/test-scale-optimizations.c
 	$(CC) -O3 -Wall -Wextra -Werror -o $@ $<

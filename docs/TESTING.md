@@ -55,6 +55,21 @@ Repeat the matrix when 7.4-rc1 and final 7.4 headers become available. These
 checks do not establish display, DMA, suspend or hotplug behavior on hardware;
 that still needs the hardware verification below.
 
+## Motion reuse checks
+
+The offline suite includes a source-pixel motion planner and executes the actual
+motion worker against simulated framebuffer memory and time. Cases cover
+settling without new application damage, runtime disable, generations arriving
+mid-update, snapshot ownership, copy/flip failures and shutdown. A separate
+register model executes the actual private DE programming and offscreen check,
+including edge-pixel corruption and reset failure. Address/undefined-behavior
+sanitizers cover both executable models. Run them outside a tracing sandbox
+when its restrictions prevent LeakSanitizer from inspecting threads.
+
+These are correctness tests, not GPU benchmarks. No test loads a module or
+manipulates the active desktop. See [motion reuse](MOTION-REUSE.md) for the
+opt-in interface and logout activation.
+
 ## Hardware verification
 
 After a deliberate package installation and reboot, verify:

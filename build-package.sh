@@ -31,6 +31,9 @@ install -m 0644 "${project_dir}/src/Makefile" "${project_dir}/src/Kconfig" \
 	"${project_dir}/src/sm750_dither.c" \
 	"${project_dir}/src/sm750_dither.h" \
 	"${project_dir}/src/sm750_drm.c" \
+	"${project_dir}/src/sm750_motion.h" \
+	"${project_dir}/src/sm750_motion_impl.h" \
+	"${project_dir}/src/sm750_de_regs.h" \
 	"${project_dir}/src/sm750_drm_mode.c" \
 	"${project_dir}/src/sm750_drm_mode.h" \
 	"${build_root}/usr/src/${package}-${version}/src/"
@@ -46,6 +49,7 @@ install -m 0644 "${project_dir}/packaging/copyright" \
 	"${build_root}/usr/share/doc/${package}/copyright"
 install -m 0644 "${project_dir}/docs/RELEASE-NOTES.md" \
 	"${project_dir}/docs/TESTING.md" \
+	"${project_dir}/docs/MOTION-REUSE.md" \
 	"${build_root}/usr/share/doc/${package}/"
 install -m 0755 "${project_dir}/packaging/drm-postinst" \
 	"${build_root}/DEBIAN/postinst"
@@ -85,6 +89,7 @@ tar -C "${project_dir}" -czf "${source_archive}" \
 	--exclude='src/modules.order' \
 	--exclude='tests/check-vblank' \
 	--exclude='tests/test-bbdither-rgb565' \
+	--exclude='tests/test-motion-planner' \
 	--exclude='tests/test-scale-optimizations' \
 	.gitignore LICENSE Makefile README.md build-package.sh dkms.conf \
 	src docs tests tools packaging .github
