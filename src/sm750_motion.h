@@ -22,8 +22,28 @@ typedef uint8_t u8;
 #define SM750_MOTION_MIN_PIXELS 8192
 #define SM750_MOTION_MAX_SHIFT 256
 #define SM750_MOTION_SETTLE_MS 150
+#define SM750_MOTION_CONTENT_INTERVAL_MS 50
+#define SM750_MOTION_CONTENT_CANDIDATES 8
+#define SM750_MOTION_INDEX_BUCKETS 16384
+#define SM750_MOTION_INDEX_NODES 65536
+#define SM750_MOTION_CONTENT_VOTES 32
 
 struct sm750_motion_vector { int x, y; };
+struct sm750_motion_index_node {
+	u32 hash, next;
+	unsigned short x, y;
+};
+struct sm750_motion_vote {
+	struct sm750_motion_vector vector;
+	unsigned int count;
+};
+struct sm750_motion_index {
+	u32 heads[SM750_MOTION_INDEX_BUCKETS];
+	struct sm750_motion_index_node nodes[SM750_MOTION_INDEX_NODES];
+	struct sm750_motion_vote votes[SM750_MOTION_CONTENT_VOTES];
+	unsigned short rows[64];
+	unsigned int count, row_count;
+};
 struct sm750_motion_rect { unsigned int x1, x2, y1, y2; };
 struct sm750_motion_plan {
 	struct sm750_motion_rect rects[SM750_MOTION_MAX_RECTS];
@@ -33,6 +53,22 @@ struct sm750_motion_plan {
 
 static inline int sm750_motion_min(int a, int b) { return a < b ? a : b; }
 static inline int sm750_motion_max(int a, int b) { return a > b ? a : b; }
+
+/* XRGB's upper byte is padding, not part of the displayed colour. */
+static inline bool sm750_motion_same_rgb(u32 a, u32 b)
+{
+	return !((a ^ b) & 0xffffffU);
+}
+
+static inline bool sm750_motion_equal(const u32 *a, const u32 *b, unsigned int count)
+{
+	unsigned int i;
+
+	if (!memcmp(a, b, count * sizeof(*a))) return true;
+	for (i = 0; i < count; i++)
+		if (!sm750_motion_same_rgb(a[i], b[i])) return false;
+	return true;
+}
 
 static inline bool sm750_motion_vector_valid(int dx, int dy)
 {
@@ -84,16 +120,16 @@ static inline void sm750_motion_damage(const u32 *now, const u32 *old,
 	for (y = 0; y < height; y++) {
 		const u32 *n = now + (size_t)y * stride;
 		const u32 *o = old + (size_t)y * stride;
-		if (!memcmp(n, o, width * sizeof(*n)))
+		if (sm750_motion_equal(n, o, width))
 			continue;
 		x = 0;
 		while (x < width) {
 			unsigned int start, end;
 			int x1, x2;
 
-			while (x < width && n[x] == o[x]) x++;
+			while (x < width && sm750_motion_same_rgb(n[x], o[x])) x++;
 			start = x;
-			while (x < width && n[x] != o[x]) x++;
+			while (x < width && !sm750_motion_same_rgb(n[x], o[x])) x++;
 			end = x;
 			if (start == end) break;
 			x1 = (int)(start * output_width / width) - (int)margin;
@@ -117,11 +153,149 @@ static inline unsigned int sm750_motion_score(const u32 *now, const u32 *old,
 		const u32 *same = old + (size_t)y * stride;
 		const u32 *shifted = old + (size_t)(y - dy) * stride;
 		for (x = left; x + SM750_MOTION_MIN_RUN <= right; x += SM750_MOTION_MIN_RUN)
-			if (memcmp(n + x, same + x, SM750_MOTION_MIN_RUN * sizeof(u32)) &&
-			    !memcmp(n + x, shifted + x - dx, SM750_MOTION_MIN_RUN * sizeof(u32)))
+			if (!sm750_motion_equal(n + x, same + x, SM750_MOTION_MIN_RUN) &&
+			    sm750_motion_equal(n + x, shifted + x - dx, SM750_MOTION_MIN_RUN))
 				score++;
 	}
 	return score;
+}
+
+static inline u32 sm750_motion_hash(const u32 *row)
+{
+	u32 hash = 0;
+	unsigned int i;
+
+	for (i = 0; i < SM750_MOTION_MIN_RUN; i++)
+		hash = hash * 33U + (row[i] & 0xffffffU);
+	return hash;
+}
+
+static inline unsigned int sm750_motion_bucket(u32 hash)
+{
+	return (hash ^ (hash >> 16)) & (SM750_MOTION_INDEX_BUCKETS - 1);
+}
+
+static inline void sm750_motion_vote(struct sm750_motion_index *index, int dx, int dy)
+{
+	unsigned int i, empty = SM750_MOTION_CONTENT_VOTES;
+
+	for (i = 0; i < SM750_MOTION_CONTENT_VOTES; i++) {
+		struct sm750_motion_vote *v = &index->votes[i];
+		if (!v->count) empty = i;
+		else if (v->vector.x == dx && v->vector.y == dy) { v->count++; return; }
+	}
+	if (empty < SM750_MOTION_CONTENT_VOTES) {
+		index->votes[empty].vector = (struct sm750_motion_vector){ dx, dy };
+		index->votes[empty].count = 1;
+		return;
+	}
+	/* Bounded heavy-hitter voting: repeated translations survive unrelated
+	 * matches without an unbounded list of candidates or hash-chain walks.
+	 */
+	for (i = 0; i < SM750_MOTION_CONTENT_VOTES; i++) index->votes[i].count--;
+}
+
+static inline void sm750_motion_add_row(struct sm750_motion_index *index,
+		unsigned int y, unsigned int height)
+{
+	unsigned int i;
+
+	if (y >= height || index->row_count == 64) return;
+	for (i = 0; i < index->row_count; i++)
+		if (index->rows[i] == y) return;
+	index->rows[index->row_count++] = y;
+}
+
+/* Source-derived hints for compositors which do not use the DRM cursor plane.
+ * Index old 64-pixel runs every 32 columns and two rows. Search every column
+ * of paired current rows, so arbitrary dx/dy are not restricted to that grid.
+ * Hashes only propose candidates; all matches and the final copy plan compare
+ * actual RGB pixels. Fixed index, 64 query rows, eight links per bucket and
+ * eight returned vectors bound the work even on flat/repetitive images.
+ */
+static inline unsigned int sm750_motion_content_candidates(
+		const u32 *now, const u32 *old, unsigned int width,
+		unsigned int height, unsigned int stride,
+		struct sm750_motion_index *index, struct sm750_motion_vector *out)
+{
+	u32 power = 1;
+	unsigned int x, y, i, n = 0, step = (height + 15) / 16;
+
+	index->row_count = index->count = 0;
+	if (width < SM750_MOTION_MIN_RUN || width > 2560 ||
+	    !height || height > 1152 || width > stride) return 0;
+	for (y = 0; y < height; y += step) {
+		unsigned int first = y, end = sm750_motion_min(y + step, height), last = end;
+		while (first < end && sm750_motion_equal(now + (size_t)first * stride,
+			old + (size_t)first * stride, width)) first++;
+		if (first == end) continue;
+		while (last > first + 1 && sm750_motion_equal(now + (size_t)(last - 1) * stride,
+			old + (size_t)(last - 1) * stride, width)) last--;
+		sm750_motion_add_row(index, first, height);
+		sm750_motion_add_row(index, first + 1, height);
+		sm750_motion_add_row(index, last - 1, height);
+		if (last > 1) sm750_motion_add_row(index, last - 2, height);
+	}
+	if (!index->row_count) return 0;
+	memset(index->heads, 0, sizeof(index->heads));
+	memset(index->votes, 0, sizeof(index->votes));
+	for (i = 1; i < SM750_MOTION_MIN_RUN; i++) power *= 33U;
+	for (y = 0; y < height; y += 2) {
+		const u32 *row = old + (size_t)y * stride;
+		u32 hash = sm750_motion_hash(row);
+
+		for (x = 0; x + SM750_MOTION_MIN_RUN <= width; x++) {
+			if (!(x & 31U)) {
+				unsigned int bucket = sm750_motion_bucket(hash);
+				struct sm750_motion_index_node *node;
+				if (index->count == SM750_MOTION_INDEX_NODES) return 0;
+				node = &index->nodes[index->count];
+				node->hash = hash; node->x = x; node->y = y;
+				node->next = index->heads[bucket];
+				index->heads[bucket] = ++index->count;
+			}
+			if (x + SM750_MOTION_MIN_RUN < width)
+				hash = (hash - (row[x] & 0xffffffU) * power) * 33U +
+					(row[x + SM750_MOTION_MIN_RUN] & 0xffffffU);
+		}
+	}
+	for (i = 0; i < index->row_count; i++) {
+		const u32 *row, *same;
+		u32 hash;
+
+		y = index->rows[i];
+		row = now + (size_t)y * stride;
+		same = old + (size_t)y * stride;
+		hash = sm750_motion_hash(row);
+
+		for (x = 0; x + SM750_MOTION_MIN_RUN <= width; x++) {
+			u32 link = index->heads[sm750_motion_bucket(hash)];
+			unsigned int visited = 0;
+
+			while (link && visited++ < 8) {
+				const struct sm750_motion_index_node *node = &index->nodes[link - 1];
+				int dx = (int)x - node->x, dy = (int)y - node->y;
+				link = node->next;
+				if (node->hash != hash || !sm750_motion_vector_valid(dx, dy)) continue;
+				if (sm750_motion_equal(row + x, same + x, SM750_MOTION_MIN_RUN)) break;
+				if (sm750_motion_equal(row + x, old + (size_t)node->y * stride + node->x,
+						SM750_MOTION_MIN_RUN))
+					sm750_motion_vote(index, dx, dy);
+			}
+			if (x + SM750_MOTION_MIN_RUN < width)
+				hash = (hash - (row[x] & 0xffffffU) * power) * 33U +
+					(row[x + SM750_MOTION_MIN_RUN] & 0xffffffU);
+		}
+	}
+	while (n < SM750_MOTION_CONTENT_CANDIDATES) {
+		unsigned int best = 0;
+		for (i = 1; i < SM750_MOTION_CONTENT_VOTES; i++)
+			if (index->votes[i].count > index->votes[best].count) best = i;
+		if (!index->votes[best].count) break;
+		out[n++] = index->votes[best].vector;
+		index->votes[best].count = 0;
+	}
+	return n;
 }
 
 /* Signed nearest rounding with a retained rational remainder. */
@@ -161,10 +335,10 @@ static inline bool sm750_motion_build(const u32 *now, const u32 *old,
 			int start, x1, x2;
 			bool changed = false;
 
-			while (x < right && n[x] != shifted[x - dx]) x++;
+			while (x < right && !sm750_motion_same_rgb(n[x], shifted[x - dx])) x++;
 			start = x;
-			while (x < right && n[x] == shifted[x - dx]) {
-				changed |= n[x] != same[x];
+			while (x < right && sm750_motion_same_rgb(n[x], shifted[x - dx])) {
+				changed |= !sm750_motion_same_rgb(n[x], same[x]);
 				x++;
 			}
 			if (!changed || x - start < SM750_MOTION_MIN_RUN) continue;

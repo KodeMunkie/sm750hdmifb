@@ -29,12 +29,15 @@ static void check_motion(unsigned int width, int dx, int dy, int wx, int wy)
 	u32 *now = calloc(STRIDE * HEIGHT, sizeof(u32));
 	u8 *needed = calloc(OUTPUT * HEIGHT, 1);
 	struct sm750_motion_plan *plan = calloc(1, sizeof(*plan));
+	struct sm750_motion_index *index = calloc(1, sizeof(*index));
 	struct sm750_motion_vector candidates[SM750_MOTION_MAX_CANDIDATES];
+	struct sm750_motion_vector content[SM750_MOTION_CONTENT_CANDIDATES];
 	unsigned int n, i, best = 0, winner = 0;
-	assert(old && now && needed && plan);
+	unsigned int ow = width < OUTPUT ? width : OUTPUT;
+	assert(old && now && needed && plan && index);
 	image(old, width, wx, wy, 0);
 	image(now, width, wx + dx, wy + dy, 7);
-	sm750_motion_damage(now, old, width, HEIGHT, STRIDE, OUTPUT, 2, false, needed);
+	sm750_motion_damage(now, old, width, HEIGHT, STRIDE, ow, 2, false, needed);
 	n = sm750_motion_candidates(candidates, dx, dy, dx, dy);
 	assert(n <= SM750_MOTION_MAX_CANDIDATES);
 	for (i = 0; i < n; i++) {
@@ -43,34 +46,41 @@ static void check_motion(unsigned int width, int dx, int dy, int wx, int wy)
 		if (score > best) { best = score; winner = i; }
 	}
 	assert(best && candidates[winner].x == dx && candidates[winner].y == dy);
-	assert(sm750_motion_build(now, old, width, HEIGHT, STRIDE, OUTPUT,
+	n = sm750_motion_content_candidates(now, old, width, HEIGHT, STRIDE, index, content);
+	assert(n && n <= SM750_MOTION_CONTENT_CANDIDATES);
+	for (i = 0; i < n; i++)
+		if (content[i].x == dx && content[i].y == dy) break;
+	assert(i < n); /* Software cursor: the source image supplies the real vector. */
+	assert(sm750_motion_build(now, old, width, HEIGHT, STRIDE, ow,
 		dx, dy, 0, needed, plan));
 	assert(plan->pixels >= SM750_MOTION_MIN_PIXELS);
 	for (i = 0; i < plan->count; i++) {
 		const struct sm750_motion_rect *r = &plan->rects[i];
-		assert(r->x2 <= OUTPUT && r->y2 <= HEIGHT && r->x1 < r->x2 && r->y1 < r->y2);
-		assert((int)r->x1 - plan->dx >= 0 && (int)r->x2 - plan->dx <= OUTPUT);
+		assert(r->x2 <= ow && r->y2 <= HEIGHT && r->x1 < r->x2 && r->y1 < r->y2);
+		assert((int)r->x1 - plan->dx >= 0 && (int)r->x2 - plan->dx <= (int)ow);
 		assert((int)r->y1 - plan->dy >= 0 && (int)r->y2 - plan->dy <= HEIGHT);
 	}
 	/* Identical images and cursor-only movement produce no reusable work. */
-	sm750_motion_damage(old, old, width, HEIGHT, STRIDE, OUTPUT, 2, false, needed);
+	sm750_motion_damage(old, old, width, HEIGHT, STRIDE, ow, 2, false, needed);
 	assert(!sm750_motion_score(old, old, width, HEIGHT, STRIDE, dx, dy));
-	assert(!sm750_motion_build(old, old, width, HEIGHT, STRIDE, OUTPUT,
+	assert(!sm750_motion_build(old, old, width, HEIGHT, STRIDE, ow,
 		dx, dy, 0, needed, plan));
+	assert(!sm750_motion_content_candidates(old, old, width, HEIGHT, STRIDE, index, content));
 	/* Forced refinement covers the whole image even with identical sources. */
-	sm750_motion_damage(old, old, width, HEIGHT, STRIDE, OUTPUT, 2, true, needed);
-	for (i = 0; i < OUTPUT * HEIGHT; i++) assert(needed[i] == 1);
-	free(plan); free(needed); free(now); free(old);
+	sm750_motion_damage(old, old, width, HEIGHT, STRIDE, ow, 2, true, needed);
+	for (i = 0; i < ow * HEIGHT; i++) assert(needed[i] == 1);
+	free(index); free(plan); free(needed); free(now); free(old);
 }
 
 static void rounding(unsigned int width)
 {
 	int remainder = 0, total = 0;
+	unsigned int ow = width < OUTPUT ? width : OUTPUT;
 	for (int i = 0; i < (int)width; i++)
-		total += sm750_motion_displacement(1, width, OUTPUT, &remainder);
-	assert(total == OUTPUT && remainder == 0);
+		total += sm750_motion_displacement(1, width, ow, &remainder);
+	assert(total == (int)ow && remainder == 0);
 	for (int i = 0; i < (int)width; i++)
-		total += sm750_motion_displacement(-1, width, OUTPUT, &remainder);
+		total += sm750_motion_displacement(-1, width, ow, &remainder);
 	assert(total == 0 && remainder == 0);
 }
 
@@ -100,10 +110,36 @@ static void bounded_plan(void)
 	free(plan); free(needed); free(now); free(old);
 }
 
+static void padding_and_collisions(void)
+{
+	u32 a[SM750_MOTION_MIN_RUN], b[SM750_MOTION_MIN_RUN];
+	struct sm750_motion_index *index = calloc(1, sizeof(*index));
+	struct sm750_motion_vector vectors[SM750_MOTION_CONTENT_CANDIDATES];
+
+	assert(index);
+	for (unsigned int i = 0; i < SM750_MOTION_MIN_RUN; i++) {
+		a[i] = 1000;
+		b[i] = a[i] | 0xff000000U;
+	}
+	assert(sm750_motion_equal(a, b, SM750_MOTION_MIN_RUN));
+	assert(sm750_motion_hash(a) == sm750_motion_hash(b));
+	assert(!sm750_motion_content_candidates(b, a, SM750_MOTION_MIN_RUN, 1,
+		SM750_MOTION_MIN_RUN, index, vectors));
+	memcpy(b, a, sizeof(a));
+	/* Construct a polynomial-hash collision. It must not prove RGB equality. */
+	b[0]++; b[1] -= 33;
+	assert(sm750_motion_hash(a) == sm750_motion_hash(b));
+	assert(!sm750_motion_equal(a, b, SM750_MOTION_MIN_RUN));
+	assert(!sm750_motion_content_candidates(a, b, 2561, 1, 2561, index, vectors));
+	assert(!sm750_motion_content_candidates(a, b, SM750_MOTION_MIN_RUN, 1153,
+		SM750_MOTION_MIN_RUN, index, vectors));
+	free(index);
+}
+
 int main(void)
 {
-	unsigned int widths[] = {2048, 2464, 2560};
-	for (unsigned int w = 0; w < 3; w++) {
+	unsigned int widths[] = {1280, 1366, 1920, 2048, 2464, 2560};
+	for (unsigned int w = 0; w < sizeof(widths) / sizeof(widths[0]); w++) {
 		for (int dx = -15; dx <= 15; dx += 15)
 			for (int dy = -10; dy <= 10; dy += 10)
 				if (dx || dy) check_motion(widths[w], dx, dy, 400, 25);
@@ -115,6 +151,7 @@ int main(void)
 	assert(!sm750_motion_vector_valid(257, 0));
 	assert(!sm750_motion_vector_valid(0, -257));
 	bounded_plan();
-	puts("Motion planner: direction, clipping, changed content, stationary images and rational rounding passed");
+	padding_and_collisions();
+	puts("Motion planner: content-derived vectors, 1280/1920 strides, clipping, padding, hash collisions and rational rounding passed");
 	return 0;
 }

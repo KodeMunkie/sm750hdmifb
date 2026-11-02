@@ -21,9 +21,21 @@ RGB565 source support, Mesa driver or 3D demo is introduced by this branch.
 The worker freezes one mailbox generation and compares it with the source
 represented by the previous committed display. Cursor displacement and the
 last successful displacement, each with adjacent candidates, bound the search
-to at most eighteen vectors within 256 pixels per axis. Cursor movement alone
+to at most eighteen fast-path vectors within 256 pixels per axis. Cursor movement alone
 does not authorize a copy. Sampled matches select a vector; full source-pixel
 comparisons then verify every accepted run, with a minimum of 64 pixels.
+
+When cursor hints are unavailable or do not yield a useful plan, a source-only
+fallback indexes 64-pixel RGB runs in the previous image. It samples old runs
+every 32 columns and two rows, then searches paired changed rows at every
+column. Paired rows preserve arbitrary vertical offsets despite the sparse
+index. A fixed-size index, at most 64 query rows, eight links per bucket and
+eight proposed vectors bound the search. Attempts are limited to once per
+50 ms; a learned vector uses the existing fast path. Hash matches are verified
+against RGB pixels before voting and again by the normal copy planner. XRGB
+padding bytes are ignored because they do not contribute to displayed colour.
+This supports Xorg/compositors which render their own cursor and leave the DRM
+hardware-cursor plane unused.
 
 Matching runs merge into at most 1024 rectangles. Reuse needs at least 8192
 physical pixels, avoiding a full-buffer seed for tiny changes. The front
@@ -60,7 +72,10 @@ The PCI device's read-only `motion_stats` attribute reports:
 - `reused_pixels`, counting motion rectangles rather than front-to-back seeds;
 - `uploaded_bytes`, counting requested CPU/DMA uploads, including mirrored
   recovery copies but excluding VRAM-to-VRAM copies;
-- completed `refinements` and `fallbacks`.
+- completed `refinements` and `fallbacks`;
+- `content_searches` and `content_proposals`, showing whether the source-only
+  fallback ran and found candidate vectors. These do not themselves prove a
+  successful copy; `reused_pixels` records accepted copies.
 
 For example, locate the device with PCI ID `126f:0750` and read its
 `/sys/bus/pci/devices/PCI_ADDRESS/motion_stats` file. This needs no benchmark,
@@ -128,3 +143,22 @@ worker has independently verified that the desktop is gone.
   desktops, and refuse display reload during shutdown. Thirteen installer
   regression cases cover these conditions and safe rearming with the original
   root-owned backup. Driver code and the validated candidate are unchanged.
+
+## Fix log: 2 November 2026
+
+The active 1920x1080 desktop used a software cursor: DRM showed the cursor plane
+unbound, and an eight-second passive trace saw 172 eligible frames with no
+cursor position and no previous motion vector. The detector therefore had no
+way to bootstrap its first copy. This was not a resolution restriction.
+
+Added the bounded source-only fallback and RGB-only matching above. Regression
+tests now use actual 1280/1366/1920 physical pitches separately from the 2048-pixel
+snapshot stride, alongside 2048 native and both wide modes. Software-cursor
+cases keep the DRM position fixed at zero, move source content in both axes,
+vary XRGB padding, verify reuse and verify the exact settled image. Synthetic
+hash collisions are explicitly rejected as proof of pixel equality.
+
+The same review also separated visible output width from padded VRAM pitch:
+1366-pixel rows use a 1368-pixel memory stride. Reuse now copies and compares
+only visible pixels while preserving that stride. The current 1920-pixel mode
+has no such padding; its observed failure was the missing cursor hint.

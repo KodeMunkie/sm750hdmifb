@@ -161,11 +161,13 @@ static void sm750_motion_free(void *data)
 	kvfree(sdev->motion.allocated_output);
 	kvfree(sdev->motion.needed);
 	kvfree(sdev->motion.plan);
+	kvfree(sdev->motion.index);
 	sdev->motion.source = NULL;
 	sdev->motion.output = NULL;
 	sdev->motion.allocated_output = NULL;
 	sdev->motion.needed = NULL;
 	sdev->motion.plan = NULL;
+	sdev->motion.index = NULL;
 }
 
 static bool sm750_motion_allocate(struct sm750_drm_device *sdev)
@@ -180,7 +182,8 @@ static bool sm750_motion_allocate(struct sm750_drm_device *sdev)
 	m->allocated_output = m->output;
 	m->needed = kvcalloc(rows * SM750_DRM_PHYSICAL_MAX_WIDTH, 1, GFP_KERNEL);
 	m->plan = kvzalloc(sizeof(*m->plan), GFP_KERNEL);
-	if (!m->source || !m->output || !m->needed || !m->plan) {
+	m->index = kvzalloc(sizeof(*m->index), GFP_KERNEL);
+	if (!m->source || !m->output || !m->needed || !m->plan || !m->index) {
 		sm750_motion_free(sdev);
 		m->failed = true;
 		atomic64_inc(&m->fallbacks);
@@ -230,8 +233,10 @@ static noinline_for_stack bool sm750_motion_frame(struct sm750_drm_device *sdev)
 {
 	struct sm750_motion_state *m = &sdev->motion;
 	struct sm750_motion_vector candidates[SM750_MOTION_MAX_CANDIDATES];
+	struct sm750_motion_vector content[SM750_MOTION_CONTENT_CANDIDATES];
 	unsigned int width = sdev->shadow_source_width, height = sdev->shadow_source_height;
-	unsigned int ow = sdev->scanout_pitch / sizeof(u16), i, y, best = 0, score;
+	unsigned int ow = sdev->softscale_active ? SM750_DRM_PHYSICAL_MAX_WIDTH : width;
+	unsigned int i, y, best = 0, score;
 	unsigned int candidate_count, selected = 0;
 	u64 cursor;
 	bool refine, reuse = false, enabled = READ_ONCE(motion_reuse);
@@ -246,7 +251,7 @@ static noinline_for_stack bool sm750_motion_frame(struct sm750_drm_device *sdev)
 	    !sdev->shadow_source_snapshot_valid || !sdev->rgb565_scanout_snapshot_valid ||
 	    !width || width > SM750_DRM_MAX_WIDTH || !height || height > SM750_DRM_MAX_HEIGHT ||
 	    ow > SM750_DRM_PHYSICAL_MAX_WIDTH ||
-	    (!sdev->softscale_active && ow != width) ||
+	    sdev->scanout_pitch / sizeof(u16) < ow ||
 	    sm750_get_chip_type() == SM750LE)
 		return false;
 	if (!sm750_motion_allocate(sdev))
@@ -281,6 +286,29 @@ static noinline_for_stack bool sm750_motion_frame(struct sm750_drm_device *sdev)
 		reuse = sm750_motion_build(m->source, sdev->shadow_source_snapshot,
 			width, height, SM750_DRM_MAX_WIDTH, ow, dx, dy,
 			m->remainder, m->needed, m->plan);
+	}
+	if (!reuse && enabled && !refine && time_after_eq(jiffies, m->content_deadline)) {
+		/* Software cursors never update the DRM cursor plane. Bootstrap from
+		 * source content rather than requiring a previous successful vector.
+		 */
+		m->content_deadline = jiffies + msecs_to_jiffies(SM750_MOTION_CONTENT_INTERVAL_MS);
+		atomic64_inc(&m->content_searches);
+		candidate_count = sm750_motion_content_candidates(m->source,
+			sdev->shadow_source_snapshot, width, height,
+			SM750_DRM_MAX_WIDTH, m->index, content);
+		atomic64_add(candidate_count, &m->content_proposals);
+		best = 0;
+		for (i = 0; i < candidate_count; i++) {
+			score = sm750_motion_score(m->source, sdev->shadow_source_snapshot,
+				width, height, SM750_DRM_MAX_WIDTH, content[i].x, content[i].y);
+			if (score > best) { best = score; selected = i; }
+		}
+		if (best) {
+			dx = content[selected].x; dy = content[selected].y;
+			reuse = sm750_motion_build(m->source, sdev->shadow_source_snapshot,
+				width, height, SM750_DRM_MAX_WIDTH, ow, dx, dy,
+				m->remainder, m->needed, m->plan);
+		}
 	}
 	if (!reuse && !m->dirty) {
 		/* Preserve ordinary full-frame staging and its presentation policy. */
@@ -380,11 +408,12 @@ static ssize_t motion_stats_show(struct device *dev,
 
 	if (!sdev) return -ENODEV;
 	m = &sdev->motion;
-	return sysfs_emit(buf, "requested=%u tested=%u failed=%u blocked=%u approximate=%u reused_pixels=%lld uploaded_bytes=%lld refinements=%lld fallbacks=%lld\n",
+	return sysfs_emit(buf, "requested=%u tested=%u failed=%u blocked=%u approximate=%u reused_pixels=%lld uploaded_bytes=%lld refinements=%lld fallbacks=%lld content_searches=%lld content_proposals=%lld\n",
 		READ_ONCE(motion_reuse), READ_ONCE(m->tested), READ_ONCE(m->failed),
 		READ_ONCE(m->blocked), READ_ONCE(m->dirty),
 		atomic64_read(&m->reused_pixels), atomic64_read(&m->uploaded_bytes),
-		atomic64_read(&m->refinements), atomic64_read(&m->fallbacks));
+		atomic64_read(&m->refinements), atomic64_read(&m->fallbacks),
+		atomic64_read(&m->content_searches), atomic64_read(&m->content_proposals));
 }
 static DEVICE_ATTR_RO(motion_stats);
 static struct attribute *sm750_motion_attrs[] = { &dev_attr_motion_stats.attr, NULL };

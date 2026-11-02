@@ -252,12 +252,14 @@ struct sm750_motion_state {
 	u16 *allocated_output;
 	u8 *needed;
 	struct sm750_motion_plan *plan;
+	struct sm750_motion_index *index;
 	struct delayed_work refine_work;
-	unsigned long deadline;
+	unsigned long deadline, content_deadline;
 	u64 cursor;
 	int dx, dy, remainder;
 	bool initialized, tested, failed, blocked, dirty;
 	atomic64_t reused_pixels, uploaded_bytes, refinements, fallbacks;
+	atomic64_t content_searches, content_proposals;
 };
 
 struct sm750_drm_device {
@@ -2632,6 +2634,7 @@ static void sm750_async_quiesce(struct sm750_drm_device *sdev)
 	sdev->motion.dirty = false;
 	sdev->motion.tested = false;
 	sdev->motion.dx = sdev->motion.dy = sdev->motion.remainder = 0;
+	sdev->motion.content_deadline = 0;
 }
 
 static void sm750_cursor_disable_locked(struct sm750_drm_device *sdev)
@@ -3544,6 +3547,8 @@ static int sm750_pci_probe(struct pci_dev *pdev,
 	atomic64_set(&sdev->motion.uploaded_bytes, 0);
 	atomic64_set(&sdev->motion.refinements, 0);
 	atomic64_set(&sdev->motion.fallbacks, 0);
+	atomic64_set(&sdev->motion.content_searches, 0);
+	atomic64_set(&sdev->motion.content_proposals, 0);
 	ret = devm_add_action_or_reset(&pdev->dev, sm750_motion_free, sdev);
 	if (ret)
 		return ret;

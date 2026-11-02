@@ -107,6 +107,8 @@ struct sm750_drm_device {
 static int copy_calls, fail_copy_at, selftest_error;
 static bool fail_flip, fail_recovery;
 static unsigned int writes;
+static unsigned int output_width(const struct sm750_drm_device *s) { return s->softscale_active ? 2048 : s->shadow_source_width; }
+static unsigned int physical_stride(const struct sm750_drm_device *s) { return s->scanout_pitch / 2; }
 static int sm750_motion_selftest(struct sm750_drm_device *s) {
     if (selftest_error) return selftest_error;
     s->motion.tested = true; return 0;
@@ -118,7 +120,7 @@ static int sm750_motion_copy(struct sm750_drm_device *s,
         u32 src, u32 dst, u32 pitch, u32 sx, u32 sy, u32 dx, u32 dy,
         u32 width, u32 height) {
     assert(!s->motion.blocked && s->shadow_lock);
-    assert(src != dst && sx + width <= 2048 && dx + width <= 2048);
+    assert(src != dst && sx + width <= output_width(s) && dx + width <= output_width(s));
     assert(sy + height <= 192 && dy + height <= 192);
     ++copy_calls;
     if (copy_calls == fail_copy_at) return -ETIMEDOUT;
@@ -127,8 +129,8 @@ static int sm750_motion_copy(struct sm750_drm_device *s,
                s->vram + src / 2 + (sy+y)*pitch/2 + sx, width * 2);
     return 0;
 }
-static u16 pixel(const u32 *row, unsigned int x, unsigned int y, unsigned int width) {
-    unsigned int source = x * width / 2048;
+static u16 pixel(const u32 *row, unsigned int x, unsigned int y, unsigned int width, unsigned int ow) {
+    unsigned int source = x * width / ow;
     unsigned int next = min(source + 1, width - 1);
     return (u16)((row[source] * 3U + row[next]) ^ (x * 73U + y * 59U));
 }
@@ -136,19 +138,19 @@ static void render(struct sm750_drm_device *s, const u32 *row, unsigned int y,
         unsigned int x1, unsigned int x2) {
     assert(!s->motion.blocked);
     for (unsigned int x = x1; x < x2; x++) {
-        u16 value = pixel(row, x, y, s->shadow_source_width);
-        s->vram[s->shadow_upload_offset / 2 + y * 2048 + x] = value;
+        u16 value = pixel(row, x, y, s->shadow_source_width, output_width(s));
+        s->vram[s->shadow_upload_offset / 2 + y * physical_stride(s) + x] = value;
         if (s->backbuffer_mirror)
-            s->vram[(s->shadow_upload_offset ? 0 : 2048*192) + y * 2048 + x] = value;
+            s->vram[(s->shadow_upload_offset == s->scanout_offset ? s->backbuffer_offset : s->scanout_offset) / 2 + y * physical_stride(s) + x] = value;
         s->rgb565_scanout_snapshot[y * 2048 + x] = value;
         writes++;
     }
 }
 static void sm750_softscale_upload_span(struct sm750_drm_device *s, const u32 *row,
         unsigned int y, unsigned int x1, unsigned int x2) {
-    unsigned int a = x1 * 2048 / s->shadow_source_width;
-    unsigned int b = DIV_ROUND_UP(x2 * 2048, s->shadow_source_width);
-    render(s, row, y, a > 2 ? a - 2 : 0, min(b + 2, 2048));
+    unsigned int a = x1 * output_width(s) / s->shadow_source_width;
+    unsigned int b = DIV_ROUND_UP(x2 * output_width(s), s->shadow_source_width);
+    render(s, row, y, a > 2 ? a - 2 : 0, min(b + 2, output_width(s)));
 }
 static void sm750_unscaled_upload_span(struct sm750_drm_device *s, const u32 *row,
         unsigned int y, unsigned int x, unsigned int count) {
@@ -161,7 +163,7 @@ static void sm750_shadow_source_rect_locked(struct sm750_drm_device *s,
     const u32 *pixels = async ? s->async_source : source->vaddr;
     assert(pitch == 2560 * 4);
     for (int y = rect->y1; y < rect->y2; y++) {
-        render(s, pixels + y * 2560, y, 0, 2048);
+        render(s, pixels + y * 2560, y, 0, output_width(s));
         memcpy(s->shadow_source_snapshot + y * 2560, pixels + y * 2560,
                s->shadow_source_width * 4);
     }
@@ -203,22 +205,22 @@ static void queued(struct sm750_drm_device *s) {
 static unsigned int differences(struct sm750_drm_device *s, unsigned int offset) {
     unsigned int n = 0;
     for (unsigned int y = 0; y < 192; y++)
-        for (unsigned int x = 0; x < 2048; x++)
-            n += s->vram[offset/2 + y*2048+x] != pixel(s->async_source+y*2560,x,y,s->shadow_source_width);
+        for (unsigned int x = 0; x < output_width(s); x++)
+            n += s->vram[offset/2 + y*physical_stride(s)+x] != pixel(s->async_source+y*2560,x,y,s->shadow_source_width,output_width(s));
     return n;
 }
 static void setup(struct sm750_drm_device *s, unsigned int width) {
     memset(s,0,sizeof(*s));
     selftest_error = fail_copy_at = copy_calls = 0;
     fail_flip = fail_recovery = fail_allocation = false; motion_reuse = true; jiffies = 0; writes = 0;
-    s->shadow_source_width = width; s->shadow_source_height = 192; s->scanout_pitch = 4096;
-    s->backbuffer_offset = 2048*192*2;
+    s->shadow_source_width = width; s->shadow_source_height = 192; s->scanout_pitch = ((min(width,2048)*2+15)/16)*16;
+    s->backbuffer_offset = s->scanout_pitch*192;
     s->rgb565 = s->backbuffer_ready = s->async_source_valid = true;
-    s->softscale_active = width != 2048; s->shadow_workqueue = s;
+    s->softscale_active = width > 2048; s->shadow_workqueue = s;
     s->async_source = calloc(2560*192,4);
     s->shadow_source_snapshot = calloc(2560*192,4);
     s->rgb565_scanout_snapshot = s->original_snapshot = calloc(2048*192,2);
-    s->vram = calloc(2048*192*2,2);
+    s->vram = calloc(s->scanout_pitch*192*2,1);
     assert(s->async_source && s->shadow_source_snapshot && s->vram && s->original_snapshot);
     image(s,400,25); queued(s); queued(s); /* Establish source and cursor histories. */
 }
@@ -247,7 +249,7 @@ static void normal(unsigned int width, int dx, int dy) {
     struct sm750_drm_device s;
     setup(&s,width); writes = 0; move(&s,dx,dy);
     assert(s.motion.dirty && s.motion.reused_pixels > 8192 && s.motion.tested);
-    assert(writes < 2048*192); /* Actual worker skips conversion for copied interiors. */
+    assert(writes < output_width(&s)*192); /* Actual worker skips conversion for copied interiors. */
     unsigned long deadline = s.motion.deadline;
     jiffies = 80;
     s.async_source[5*2560+20] ^= 0xffffff;
@@ -269,6 +271,23 @@ static void fractional(void) {
     assert(s.motion.dirty && s.motion.reused_pixels > 8192);
     assert(s.motion.remainder >= -1232 && s.motion.remainder <= 1232);
     settle(&s); teardown(&s);
+}
+static void software_cursor(unsigned int width, int dx, int dy) {
+    struct sm750_drm_device s;
+    setup(&s,width);
+    jiffies = SM750_MOTION_CONTENT_INTERVAL_MS;
+    image(&s,400+dx,25+dy);
+    /* No DRM cursor position event, and XRGB padding differs across frames. */
+    for (unsigned int y=0; y<192; y++)
+        for (unsigned int x=0; x<width; x++) s.async_source[y*2560+x] |= 0xff000000U;
+    writes = 0; queued(&s);
+    assert(!s.motion_cursor);
+    assert(s.motion.dirty && s.motion.reused_pixels > 8192);
+    assert(s.motion.content_searches && s.motion.content_proposals);
+    assert(writes < output_width(&s)*192);
+    settle(&s);
+    assert(!s.motion.dirty && !differences(&s,s.scanout_offset));
+    teardown(&s);
 }
 static void failure(int kind) {
     struct sm750_drm_device s;
@@ -304,11 +323,18 @@ static void generation(void) {
     teardown(&s);
 }
 int main(void) {
-    unsigned int widths[] = {2048,2464,2560};
-    for (unsigned int w=0; w<3; w++)
+    unsigned int widths[] = {1280,1366,1920,2048,2464,2560};
+    for (unsigned int w=0; w<sizeof(widths)/sizeof(widths[0]); w++)
         for (int dx=-15; dx<=15; dx+=15)
             for (int dy=-10; dy<=10; dy+=10)
                 if (dx || dy) normal(widths[w],dx,dy);
+    for (unsigned int w=0; w<sizeof(widths)/sizeof(widths[0]); w++) {
+        software_cursor(widths[w],15,10);
+        software_cursor(widths[w],-15,-10);
+        software_cursor(widths[w],61,0);
+        software_cursor(widths[w],0,80);
+        software_cursor(widths[w],0,-80);
+    }
     fractional(); generation();
     struct sm750_drm_device shutdown;
     setup(&shutdown,2464); move(&shutdown,15,10);
@@ -321,7 +347,7 @@ int main(void) {
     move(&s,15,10);
     assert(s.motion.failed && !s.motion.source && !differences(&s,s.scanout_offset));
     teardown(&s);
-    puts("Actual motion worker: settle without damage, disable, snapshot ownership, generation race, flip/copy failures and shutdown passed");
+    puts("Actual motion worker: software-cursor reuse, 1280/1366/1920 physical strides, exact settle, disable, generation races, failures and shutdown passed");
     return 0;
 }
 """
