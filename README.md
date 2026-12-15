@@ -82,7 +82,8 @@ By default the driver:
 - Uses dithered 16-bit RGB565 scanout
 - Uses a hardware cursor
 - Coalesces updates on a worker
-- Uploads eight-row batches with DMA
+- Uploads rows in batches with DMA at 2048-wide output, and with the CPU at
+  narrower widths unless [DMA interrupts work](#dma-and-interrupts)
 - Falls back safely if DMA fails
 
 Applications still render in 32-bit colour. Immediately before upload, the
@@ -106,8 +107,8 @@ example, enter `enable_dma=0` as `sm750hdmidrm.enable_dma=0` in GRUB.
 | `scanout_format=rgb565`<br>Default: `rgb565-bbdither` | Only for plain RGB565 | Disables the dither and green correction, reducing colour quality |
 | `dither_green_gain=94`<br>Default: `94` | No need; correction is on by default | Enables the tuned green correction while dithering |
 | `dither_green_gain=100`<br>Default: `94` | To turn green correction off | Keeps the dither but may produce a greener colour balance |
-| `enable_dma=1`<br>Default: `1` | No need; DMA is on by default | Verified eight-row DMA uploads with automatic CPU fallback |
-| `enable_dma=0`<br>Default: `1` | To disable DMA | Forces CPU uploads, usually with lower update performance |
+| `enable_dma=1`<br>Default: `1` | No need; DMA is on by default | Verified batched DMA uploads with automatic CPU fallback; see [DMA and interrupts](#dma-and-interrupts) |
+| `enable_dma=0`<br>Default: `1` | To disable DMA | Forces CPU uploads. Worth trying if 2048-wide output feels sluggish |
 | `disable_hardware_cursor=1`<br>Default: `0` | For the software cursor fallback | Disables the hardware cursor and may reduce cursor responsiveness |
 | `edid_only=0`<br>Default: `1` | Required for the driver catalogue and ultrawide modes | **DANGEROUS: STOPS EDID RESTRICTING MODES AND CLOCKS THE MONITOR MAY NOT SUPPORT** |
 | `softscale_wide=1`<br>Default: `0` | Required for 2464x1080 and 2560x1080; also set `edid_only=0` | **DANGEROUS / EXPERIMENTAL: ENABLES WIDE COMPRESSION AND REQUIRES MONITOR STRETCHING** |
@@ -255,6 +256,92 @@ physical `2560x1080` panel. The complete path is therefore:
 
 *Logical desktop -> SM750 hardware scanout -> physical panel, stretched by the
 monitor.*
+
+## Performance tuning
+
+There is no 3D acceleration, so the CPU draws the desktop, and every changed
+pixel then crosses a PCIe 1.1 x1 link. On the tested system uploads peaked at
+about 99 MB/s, or roughly 24 complete 1920x1080 RGB565 frames per second.
+Full-screen video can therefore drop frames whatever the settings. A lower
+resolution helps most: 1280x720 needs less than half the data per frame.
+
+The desktop settings below are suggestions to try. Their effect on this card
+has not been measured.
+
+### Limit software rendering threads
+
+Compositors such as Cinnamon fall back to Mesa's llvmpipe renderer, which
+starts many threads on a large CPU (32 on the tested 44-thread system). They can
+compete with other work and cause stutter. To use four, add this to
+`~/.xsessionrc`, then log out and back in:
+
+```sh
+export LP_NUM_THREADS=4
+```
+
+This applies to every software-rendered OpenGL program in the session. Try 2 or
+8 if 4 is worse, or delete the line to undo it.
+
+### Let full-screen windows skip the compositor
+
+In Cinnamon this avoids compositing each frame of a full-screen video, possibly
+at the cost of tearing. It takes effect without logging out:
+
+```sh
+gsettings set org.cinnamon.muffin unredirect-fullscreen-windows true
+```
+
+Set it to `false` to undo it.
+
+### Leave Xorg's ShadowFB unset
+
+The default RGB565 modes already give Xorg a buffer in system memory, so
+`ShadowFB` only adds another copy of each update. The driver now tells Xorg
+whether it is useful, and the supplied configuration no longer forces it on.
+Remove any `Option "ShadowFB" "true"` line from your own Xorg configuration. To
+check, look for `ShadowFB: preferred NO, enabled NO`:
+
+```sh
+grep ShadowFB /var/log/Xorg.0.log
+```
+
+### Triple buffering
+
+When the whole screen changes, as in full-screen video, the driver sends a frame
+to be shown at the next refresh. Instead of waiting for that, it prepares the
+following frame in a third buffer. This is on by default. It looked slightly
+smoother on the tested system, but has not been measured, and it can add up to
+one refresh of delay while the screen changes constantly. Switch it off while a
+video plays to compare:
+
+```sh
+echo 0 | sudo tee /sys/module/sm750hdmidrm/parameters/triple_buffer
+```
+
+Use `1` to turn it back on. To keep it off after a reboot, add
+`sm750hdmidrm.triple_buffer=0` to the kernel command line. Three RGB565 buffers
+fit in the card's 16 MiB at every supported mode; otherwise the driver keeps
+using two.
+
+### DMA and interrupts
+
+DMA saves CPU time only if the card can interrupt the CPU when a transfer ends.
+Otherwise the driver has to poll, which keeps a CPU core busy during transfers.
+The driver tests this each time it loads:
+
+```sh
+journalctl -k -b | grep -E 'DMA1|upload rates'
+```
+
+- `interrupt-driven completion enabled`: interrupts work. Complete rows narrower
+  than 2048 pixels also use DMA if a short off-screen test finds it at least as
+  fast as CPU uploads.
+- `DMA1 IRQ was not delivered`: the driver polls at 2048-wide output and uses CPU
+  uploads at narrower widths. If 2048-wide output feels sluggish, try
+  `sm750hdmidrm.enable_dma=0`.
+
+On the tested system the card raises its interrupt, but neither INTx nor MSI
+reaches the CPU. The cause is unknown and may be specific to that motherboard.
 
 ## Troubleshooting
 

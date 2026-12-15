@@ -93,7 +93,9 @@ struct sm750_drm_device {
     struct sm750_motion_state motion;
     atomic64_t motion_cursor;
     u32 shadow_source_width, shadow_source_height, scanout_pitch;
-    u32 scanout_offset, backbuffer_offset, shadow_upload_offset;
+    u32 scanout_offset, backbuffer_offset, spare_offset, shadow_upload_offset;
+    u32 visible_offset;
+    bool flip_pending;
     bool rgb565, backbuffer_ready, backbuffer_mirror, softscale_active;
     bool shadow_source_snapshot_valid, rgb565_scanout_snapshot_valid;
     bool staging_measure, async_stopping, async_source_valid;
@@ -105,7 +107,7 @@ struct sm750_drm_device {
     u16 *vram, *original_snapshot;
 };
 static int copy_calls, fail_copy_at, selftest_error;
-static bool fail_flip, fail_recovery;
+static bool fail_flip, fail_recovery, triple, flip_lost;
 static unsigned int writes;
 static unsigned int output_width(const struct sm750_drm_device *s) { return s->softscale_active ? 2048 : s->shadow_source_width; }
 static unsigned int physical_stride(const struct sm750_drm_device *s) { return s->scanout_pitch / 2; }
@@ -122,6 +124,7 @@ static int sm750_motion_copy(struct sm750_drm_device *s,
     assert(!s->motion.blocked && s->shadow_lock);
     assert(src != dst && sx + width <= output_width(s) && dx + width <= output_width(s));
     assert(sy + height <= 192 && dy + height <= 192);
+    assert(dst != s->visible_offset && dst != s->scanout_offset && src == s->scanout_offset);
     ++copy_calls;
     if (copy_calls == fail_copy_at) return -ETIMEDOUT;
     for (u32 y = 0; y < height; ++y)
@@ -169,16 +172,32 @@ static void sm750_shadow_source_rect_locked(struct sm750_drm_device *s,
     }
     s->shadow_source_snapshot_valid = s->rgb565_scanout_snapshot_valid = true;
 }
+static void flip_failed(struct sm750_drm_device *s) {
+    if (s->flip_pending) s->backbuffer_offset = s->spare_offset;
+    s->flip_pending = s->backbuffer_ready = false; s->backbuffer_mirror = true;
+    s->shadow_upload_offset = s->scanout_offset;
+    s->shadow_source_snapshot_valid = s->rgb565_scanout_snapshot_valid = false;
+}
+/* With three buffers a flip stays pending until the next one is presented. */
 static bool sm750_present_staged_frame(struct sm750_drm_device *s) {
-    if (fail_flip) {
-        s->backbuffer_ready = false; s->backbuffer_mirror = true;
-        s->shadow_upload_offset = s->scanout_offset;
-        return false;
-    }
+    if (fail_flip) { flip_failed(s); return false; }
     u32 old = s->scanout_offset;
-    s->scanout_offset = s->backbuffer_offset; s->backbuffer_offset = old;
+    if (s->flip_pending) s->visible_offset = old;
+    s->scanout_offset = s->backbuffer_offset;
+    if (triple) {
+        s->backbuffer_offset = s->spare_offset; s->spare_offset = old;
+        s->flip_pending = true;
+    } else {
+        s->backbuffer_offset = old; s->visible_offset = s->scanout_offset;
+    }
+    assert(s->backbuffer_offset != s->visible_offset && s->backbuffer_offset != s->scanout_offset);
     s->shadow_upload_offset = s->scanout_offset;
     return true;
+}
+static bool sm750_flip_settle(struct sm750_drm_device *s) {
+    if (!s->flip_pending || !flip_lost) return true;
+    flip_failed(s);
+    return false;
 }
 static bool sm750_begin_staged_frame(struct sm750_drm_device *s,
         const struct drm_rect *r, unsigned int n) { (void)s; (void)r; (void)n; return false; }
@@ -212,15 +231,16 @@ static unsigned int differences(struct sm750_drm_device *s, unsigned int offset)
 static void setup(struct sm750_drm_device *s, unsigned int width) {
     memset(s,0,sizeof(*s));
     selftest_error = fail_copy_at = copy_calls = 0;
-    fail_flip = fail_recovery = fail_allocation = false; motion_reuse = true; jiffies = 0; writes = 0;
+    fail_flip = fail_recovery = fail_allocation = flip_lost = false; motion_reuse = true; jiffies = 0; writes = 0;
     s->shadow_source_width = width; s->shadow_source_height = 192; s->scanout_pitch = ((min(width,2048)*2+15)/16)*16;
     s->backbuffer_offset = s->scanout_pitch*192;
+    s->spare_offset = triple ? 2 * s->backbuffer_offset : 0;
     s->rgb565 = s->backbuffer_ready = s->async_source_valid = true;
     s->softscale_active = width > 2048; s->shadow_workqueue = s;
     s->async_source = calloc(2560*192,4);
     s->shadow_source_snapshot = calloc(2560*192,4);
     s->rgb565_scanout_snapshot = s->original_snapshot = calloc(2048*192,2);
-    s->vram = calloc(s->scanout_pitch*192*2,1);
+    s->vram = calloc(s->scanout_pitch*192*3,1);
     assert(s->async_source && s->shadow_source_snapshot && s->vram && s->original_snapshot);
     image(s,400,25); queued(s); queued(s); /* Establish source and cursor histories. */
 }
@@ -262,6 +282,50 @@ static void normal(unsigned int width, int dx, int dy) {
     motion_reuse = false; /* No new application damage after disabling. */
     settle(&s);
     assert(s.motion.refinements == 2);
+    teardown(&s);
+}
+static void queued_rect(struct sm750_drm_device *s, struct drm_rect r) {
+    s->async_damage_count = 1;
+    s->async_damage[0] = r;
+    sm750_async_shadow_work(&s->shadow_work);
+}
+/* Damage below one plan's minimum never copies or compares the source. */
+static void small_damage(unsigned int width) {
+    struct sm750_drm_device s;
+    setup(&s,width);
+    memset(s.motion.source, 0x5a, 2560*192*4);
+    long long searches = s.motion.content_searches, reused = s.motion.reused_pixels;
+    assert(!s.motion.dirty);
+    s.async_source[100*2560+30] ^= 0xffffff;
+    jiffies += SM750_MOTION_CONTENT_INTERVAL_MS;
+    queued_rect(&s,(struct drm_rect){30,100,31,101});
+    for (unsigned int i=0; i<2560*192; i++) assert(s.motion.source[i] == 0x5a5a5a5aU);
+    assert(!s.motion.dirty && s.motion.reused_pixels == reused &&
+           s.motion.content_searches == searches);
+    assert(!differences(&s,s.scanout_offset)); /* The ordinary path drew it. */
+    teardown(&s);
+}
+/* A move reported as partial damage copies and inspects only damaged rows. */
+static void partial_move(unsigned int width, bool cursor) {
+    struct sm750_drm_device s;
+    setup(&s,width);
+    memset(s.motion.source, 0x5a, 2560*192*4);
+    jiffies += SM750_MOTION_CONTENT_INTERVAL_MS;
+    image(&s,415,35);
+    if (cursor) atomic64_set(&s.motion_cursor, ((u64)15 << 32) | 10);
+    writes = 0;
+    queued_rect(&s,(struct drm_rect){400,25,1315,175});
+    assert(s.motion.dirty && s.motion.reused_pixels > 8192);
+    assert(writes < output_width(&s)*150);
+    for (unsigned int y=0; y<192; y++)
+        if (y < 25 || y >= 175)
+            for (unsigned int x=0; x<width; x++) assert(s.motion.source[y*2560+x] == 0x5a5a5a5aU);
+    for (unsigned int y=0; y<192; y++)
+        if (y < 25 || y >= 175)
+            for (unsigned int x=0; x<output_width(&s); x++)
+                assert(s.vram[s.scanout_offset/2 + y*physical_stride(&s)+x] ==
+                       pixel(s.async_source+y*2560,x,y,width,output_width(&s)));
+    settle(&s);
     teardown(&s);
 }
 static void fractional(void) {
@@ -307,6 +371,20 @@ static void failure(int kind) {
     }
     teardown(&s);
 }
+/* A queued frame never appears: any later update must repaint both candidates. */
+static void lost_flip(unsigned int width) {
+    struct sm750_drm_device s;
+    setup(&s,width);
+    move(&s,15,10); move(&s,30,20);
+    assert(s.flip_pending && s.motion.dirty && s.visible_offset != s.scanout_offset);
+    flip_lost = true;
+    s.async_source[100*2560+30] ^= 0xffffff;
+    queued_rect(&s,(struct drm_rect){30,100,31,101});
+    assert(!s.backbuffer_ready && s.backbuffer_mirror && !s.flip_pending);
+    assert(s.backbuffer_offset == s.visible_offset);
+    assert(!differences(&s,s.scanout_offset) && !differences(&s,s.visible_offset));
+    teardown(&s);
+}
 static struct sm750_drm_device *inject_device;
 static void inject_new_source(void) {
     inject_device->async_source[0] ^= 0xffffffU;
@@ -322,7 +400,7 @@ static void generation(void) {
     settle(&s); /* The later generation, not the frozen old source, must win. */
     teardown(&s);
 }
-int main(void) {
+static void scenarios(void) {
     unsigned int widths[] = {1280,1366,1920,2048,2464,2560};
     for (unsigned int w=0; w<sizeof(widths)/sizeof(widths[0]); w++)
         for (int dx=-15; dx<=15; dx+=15)
@@ -334,6 +412,11 @@ int main(void) {
         software_cursor(widths[w],61,0);
         software_cursor(widths[w],0,80);
         software_cursor(widths[w],0,-80);
+    }
+    for (unsigned int w=0; w<sizeof(widths)/sizeof(widths[0]); w++) {
+        small_damage(widths[w]);
+        partial_move(widths[w], true);
+        partial_move(widths[w], false);
     }
     fractional(); generation();
     struct sm750_drm_device shutdown;
@@ -347,7 +430,13 @@ int main(void) {
     move(&s,15,10);
     assert(s.motion.failed && !s.motion.source && !differences(&s,s.scanout_offset));
     teardown(&s);
-    puts("Actual motion worker: software-cursor reuse, 1280/1366/1920 physical strides, exact settle, disable, generation races, failures and shutdown passed");
+}
+int main(void) {
+    scenarios();
+    triple = true;
+    scenarios();
+    lost_flip(1920); lost_flip(2560);
+    puts("Actual motion worker: two and three buffers, damage-row gating, software-cursor reuse, 1280/1366/1920 physical strides, exact settle, disable, generation races, failures and shutdown passed");
     return 0;
 }
 """

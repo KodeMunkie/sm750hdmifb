@@ -2,6 +2,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include "../src/sm750_motion.h"
 
 #define STRIDE 2560
@@ -21,6 +22,57 @@ static void image(u32 *p, unsigned int width, int wx, int wy, unsigned int tick)
 				v ^= tick;
 			p[(size_t)y * STRIDE + x] = v;
 		}
+}
+
+/* A row mask covering every changed row must give exactly the unmasked
+ * result, without reading unmasked rows of now: poison them to prove it.
+ */
+static void check_masked(const u32 *now, const u32 *old, unsigned int width,
+		unsigned int ow, int dx, int dy,
+		const struct sm750_motion_vector *candidates, unsigned int count)
+{
+	u32 *poisoned = malloc(STRIDE * HEIGHT * sizeof(u32));
+	u8 *full = calloc(OUTPUT * HEIGHT, 1), *masked = calloc(OUTPUT * HEIGHT, 1);
+	struct sm750_motion_plan *a = calloc(1, sizeof(*a)), *b = calloc(1, sizeof(*b));
+	struct sm750_motion_index *index = calloc(1, sizeof(*index));
+	struct sm750_motion_vector va[SM750_MOTION_CONTENT_CANDIDATES];
+	struct sm750_motion_vector vb[SM750_MOTION_CONTENT_CANDIDATES];
+	u8 rows[HEIGHT];
+	unsigned int y, i, na, nb, marked = 0;
+	assert(poisoned && full && masked && a && b && index);
+	memcpy(poisoned, now, STRIDE * HEIGHT * sizeof(u32));
+	for (y = 0; y < HEIGHT; y++) {
+		rows[y] = !sm750_motion_equal(now + (size_t)y * STRIDE,
+			old + (size_t)y * STRIDE, width);
+		marked += rows[y];
+		if (!rows[y])
+			for (i = 0; i < width; i++)
+				poisoned[(size_t)y * STRIDE + i] = 0x00a5a5a5U ^ (i * 2654435761U);
+	}
+	assert(marked && marked < HEIGHT);
+	sm750_motion_damage(now, old, width, HEIGHT, STRIDE, ow, 2, false, full);
+	sm750_motion_damage_rows(poisoned, old, width, HEIGHT, STRIDE, ow, 2, false, rows, masked);
+	for (y = 0; y < HEIGHT; y++)
+		if (rows[y])
+			assert(!memcmp(full + y * ow, masked + y * ow, ow));
+		else
+			for (i = 0; i < ow; i++) assert(!full[y * ow + i]);
+	for (i = 0; i < count; i++)
+		assert(sm750_motion_score(now, old, width, HEIGHT, STRIDE,
+				candidates[i].x, candidates[i].y) ==
+		       sm750_motion_score_rows(poisoned, old, width, HEIGHT, STRIDE, rows,
+				candidates[i].x, candidates[i].y));
+	na = sm750_motion_content_candidates(now, old, width, HEIGHT, STRIDE, index, va);
+	nb = sm750_motion_content_candidates_rows(poisoned, old, width, HEIGHT, STRIDE,
+		rows, index, vb);
+	assert(na == nb && !memcmp(va, vb, na * sizeof(*va)));
+	assert(sm750_motion_build(now, old, width, HEIGHT, STRIDE, ow, dx, dy, 0, full, a) ==
+	       sm750_motion_build_rows(poisoned, old, width, HEIGHT, STRIDE, ow, rows,
+			dx, dy, 0, masked, b));
+	assert(a->count == b->count && a->pixels == b->pixels && a->dx == b->dx &&
+	       a->dy == b->dy && a->remainder == b->remainder);
+	assert(!memcmp(a->rects, b->rects, a->count * sizeof(*a->rects)));
+	free(index); free(b); free(a); free(masked); free(full); free(poisoned);
 }
 
 static void check_motion(unsigned int width, int dx, int dy, int wx, int wy)
@@ -60,6 +112,7 @@ static void check_motion(unsigned int width, int dx, int dy, int wx, int wy)
 		assert((int)r->x1 - plan->dx >= 0 && (int)r->x2 - plan->dx <= (int)ow);
 		assert((int)r->y1 - plan->dy >= 0 && (int)r->y2 - plan->dy <= HEIGHT);
 	}
+	check_masked(now, old, width, ow, dx, dy, candidates, n ? n : 1);
 	/* Identical images and cursor-only movement produce no reusable work. */
 	sm750_motion_damage(old, old, width, HEIGHT, STRIDE, ow, 2, false, needed);
 	assert(!sm750_motion_score(old, old, width, HEIGHT, STRIDE, dx, dy));
@@ -152,6 +205,6 @@ int main(void)
 	assert(!sm750_motion_vector_valid(0, -257));
 	bounded_plan();
 	padding_and_collisions();
-	puts("Motion planner: content-derived vectors, 1280/1920 strides, clipping, padding, hash collisions and rational rounding passed");
+	puts("Motion planner: content-derived vectors, damage row masks, 1280/1920 strides, clipping, padding, hash collisions and rational rounding passed");
 	return 0;
 }

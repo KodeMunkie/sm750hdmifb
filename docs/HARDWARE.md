@@ -35,7 +35,7 @@ specification suggests it is redundant.
 | Resolution | Up to 1920x1200 in the English product brief | Physically tested through 2048 pixels wide; 2464/2560 are logical software-scaled desktops, not native output. |
 | Display paths | Dual DAC/DVO and independent display layers | Uses the primary panel/DVO controller and one HDMI connector. |
 | 2D engine | 128-bit BitBLT/ROP3, colour expansion and lines | Not exposed as Xorg acceleration; rendering uses DRM shadow buffers. |
-| DMA | On-chip DMA controller | DMA1 uploads verified shadow spans, with automatic CPU fallback. |
+| DMA | On-chip DMA controller | DMA1 uploads verified shadow spans, with automatic CPU fallback. Completion uses INTx where delivered, otherwise polling; the advertised MSI sent nothing on the tested board. |
 | Cursors | Two hardware cursor layers | Exposes the primary 64x64 cursor plane with a software fallback. |
 | Scaling | Hardware video/layer scaling is advertised | Ultrawide desktop compression is implemented in software before scanout. |
 

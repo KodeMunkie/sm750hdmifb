@@ -25,6 +25,7 @@ build-time defaults.
 | `staging_timing` | `0` | Writable through sysfs. Log full-frame conversion/upload time and subsequent flip wait separately. Enable only during measurement. |
 | `disable_dma` | `0` | Deprecated safety veto. If set, CPU uploads are forced even when `enable_dma=1`. |
 | `backbuffer_staging` | `1` | Render an exact full-frame update into off-screen VRAM, then present it with the display controller's vblank-synchronised address flip. It is automatically unavailable when two scanout buffers do not fit. |
+| `triple_buffer` | `1` | Writable through sysfs; takes effect on the next complete frame. Prepare that frame in a third buffer while the previous one waits for vblank. May raise the full-screen update rate, at the cost of up to one refresh of delay under constant load. Set to `0` to wait for each frame to appear before starting the next. Has no effect when three buffers do not fit or `async_updates=0`. |
 | `shadow_dma_min_bytes` | `4096` | Smallest aligned upload span sent through DMA1. The one-RGB565-scanline default avoids DMA setup overhead for small interactive updates. Valid range is checked at probe. |
 | `preferred_width` | `0` | Preferred exposed mode width; use with height and refresh. |
 | `preferred_height` | `0` | Preferred exposed mode height. |

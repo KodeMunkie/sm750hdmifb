@@ -101,13 +101,13 @@ static int sm750_motion_copy(struct sm750_drm_device *sdev,
 }
 
 /* Tiny hidden correctness check, not a throughput benchmark. Two 64x8 surfaces
- * lie beyond both scanout allocations. Exercise the final pixel and a subrect,
+ * lie beyond every scanout allocation. Exercise the final pixel and a subrect,
  * with sentinel pixels on every untouched boundary.
  */
 static int sm750_motion_selftest(struct sm750_drm_device *sdev)
 {
-	u32 src = ALIGN(max(sdev->scanout_offset, sdev->backbuffer_offset) +
-			 sdev->scanout_frame_size, 16);
+	u32 src = ALIGN(max3(sdev->scanout_offset, sdev->backbuffer_offset,
+			      sdev->spare_offset) + sdev->scanout_frame_size, 16);
 	u32 dst = src + 1024;
 	u16 line[64], got[64];
 	unsigned int x, y, phase;
@@ -214,12 +214,14 @@ static void sm750_motion_refine_work(struct work_struct *work)
 static void sm750_motion_exact(struct sm750_drm_device *sdev)
 {
 	struct drm_rect full = { 0, 0, sdev->shadow_source_width, sdev->shadow_source_height };
-	struct iosys_map source = IOSYS_MAP_INIT_VADDR(sdev->motion.source);
 
+	/* motion.source holds only the rows copied for the current damage, so
+	 * repaint from the complete mailbox source, as ordinary updates do.
+	 */
 	sdev->shadow_source_snapshot_valid = false;
 	sdev->rgb565_scanout_snapshot_valid = false;
-	sm750_shadow_source_rect_locked(sdev, &source,
-		SM750_DRM_MAX_WIDTH * sizeof(u32), false, &full);
+	sm750_shadow_source_rect_locked(sdev, NULL,
+		SM750_DRM_MAX_WIDTH * sizeof(u32), true, &full);
 	sm750_shadow_finish_uploads(sdev);
 	sdev->motion.dirty = false;
 	sdev->motion.remainder = 0;
@@ -229,7 +231,8 @@ static void sm750_motion_exact(struct sm750_drm_device *sdev)
  * Approximate pixels are conservatively tracked as a whole-frame dirty region;
  * refinement therefore also repairs copied pixels outside current damage.
  */
-static noinline_for_stack bool sm750_motion_frame(struct sm750_drm_device *sdev)
+static noinline_for_stack bool sm750_motion_frame(struct sm750_drm_device *sdev,
+		const struct drm_rect *rects, unsigned int count)
 {
 	struct sm750_motion_state *m = &sdev->motion;
 	struct sm750_motion_vector candidates[SM750_MOTION_MAX_CANDIDATES];
@@ -241,6 +244,8 @@ static noinline_for_stack bool sm750_motion_frame(struct sm750_drm_device *sdev)
 	u64 cursor;
 	bool refine, reuse = false, enabled = READ_ONCE(motion_reuse);
 	u16 *old_output = sdev->rgb565_scanout_snapshot;
+	u8 *rows = m->rows;
+	u64 area = 0;
 	int dx, dy, ret;
 
 	lockdep_assert_held(&sdev->shadow_lock);
@@ -256,20 +261,47 @@ static noinline_for_stack bool sm750_motion_frame(struct sm750_drm_device *sdev)
 		return false;
 	if (!sm750_motion_allocate(sdev))
 		return false;
+	cursor = atomic64_read(&sdev->motion_cursor);
+	refine = m->dirty && (!enabled || time_after_eq(jiffies, m->deadline));
+
+	/* Rows outside this generation's damage still equal the source snapshot:
+	 * ordinary updates rely on the same invariant. Mark only damaged rows, so
+	 * the copy, comparison and search below scale with the damage instead of
+	 * the screen. Refinement repaints everything and keeps all rows.
+	 */
+	memset(rows, refine, height);
+	for (i = 0; i < count && !refine; i++) {
+		unsigned int x1 = clamp_t(int, rects[i].x1, 0, width);
+		unsigned int x2 = clamp_t(int, rects[i].x2, 0, width);
+		unsigned int y1 = clamp_t(int, rects[i].y1, 0, height);
+		unsigned int y2 = clamp_t(int, rects[i].y2, 0, height);
+
+		if (x1 >= x2 || y1 >= y2)
+			continue;
+		memset(rows + y1, 1, y2 - y1);
+		area += (u64)(x2 - x1) * (y2 - y1);
+	}
+	/* Damage smaller than one accepted plan cannot repay a front-buffer seed.
+	 * Leave it to the ordinary path without copying or comparing anything.
+	 */
+	if (!m->dirty && area * ow < (u64)SM750_MOTION_MIN_PIXELS * width) {
+		m->cursor = cursor;
+		return false;
+	}
 	mutex_lock(&sdev->async_lock);
 	if (sdev->async_stopping || !sdev->async_source_valid) {
 		mutex_unlock(&sdev->async_lock);
 		return true;
 	}
 	for (y = 0; y < height; y++)
-		memcpy(m->source + (size_t)y * SM750_DRM_MAX_WIDTH,
-			sdev->async_source + (size_t)y * SM750_DRM_MAX_WIDTH, width * sizeof(u32));
+		if (rows[y])
+			memcpy(m->source + (size_t)y * SM750_DRM_MAX_WIDTH,
+				sdev->async_source + (size_t)y * SM750_DRM_MAX_WIDTH,
+				width * sizeof(u32));
 	mutex_unlock(&sdev->async_lock);
-	cursor = atomic64_read(&sdev->motion_cursor);
-	refine = m->dirty && (!enabled || time_after_eq(jiffies, m->deadline));
-	sm750_motion_damage(m->source, sdev->shadow_source_snapshot, width, height,
+	sm750_motion_damage_rows(m->source, sdev->shadow_source_snapshot, width, height,
 		SM750_DRM_MAX_WIDTH, ow, sdev->softscale_active ? (sharpen ? 2 : 1) : 0,
-		refine, m->needed);
+		refine, rows, m->needed);
 	dx = clamp_t(s64, (s64)(s32)(cursor >> 32) - (s32)(m->cursor >> 32),
 		-SM750_MOTION_MAX_SHIFT - 1, SM750_MOTION_MAX_SHIFT + 1);
 	dy = clamp_t(s64, (s64)(s32)cursor - (s32)m->cursor,
@@ -277,14 +309,15 @@ static noinline_for_stack bool sm750_motion_frame(struct sm750_drm_device *sdev)
 	candidate_count = enabled && !refine ?
 		sm750_motion_candidates(candidates, dx, dy, m->dx, m->dy) : 0;
 	for (i = 0; i < candidate_count; i++) {
-		score = sm750_motion_score(m->source, sdev->shadow_source_snapshot,
-			width, height, SM750_DRM_MAX_WIDTH, candidates[i].x, candidates[i].y);
+		score = sm750_motion_score_rows(m->source, sdev->shadow_source_snapshot,
+			width, height, SM750_DRM_MAX_WIDTH, rows,
+			candidates[i].x, candidates[i].y);
 		if (score > best) { best = score; selected = i; }
 	}
 	if (best) {
 		dx = candidates[selected].x; dy = candidates[selected].y;
-		reuse = sm750_motion_build(m->source, sdev->shadow_source_snapshot,
-			width, height, SM750_DRM_MAX_WIDTH, ow, dx, dy,
+		reuse = sm750_motion_build_rows(m->source, sdev->shadow_source_snapshot,
+			width, height, SM750_DRM_MAX_WIDTH, ow, rows, dx, dy,
 			m->remainder, m->needed, m->plan);
 	}
 	if (!reuse && enabled && !refine && time_after_eq(jiffies, m->content_deadline)) {
@@ -293,20 +326,21 @@ static noinline_for_stack bool sm750_motion_frame(struct sm750_drm_device *sdev)
 		 */
 		m->content_deadline = jiffies + msecs_to_jiffies(SM750_MOTION_CONTENT_INTERVAL_MS);
 		atomic64_inc(&m->content_searches);
-		candidate_count = sm750_motion_content_candidates(m->source,
+		candidate_count = sm750_motion_content_candidates_rows(m->source,
 			sdev->shadow_source_snapshot, width, height,
-			SM750_DRM_MAX_WIDTH, m->index, content);
+			SM750_DRM_MAX_WIDTH, rows, m->index, content);
 		atomic64_add(candidate_count, &m->content_proposals);
 		best = 0;
 		for (i = 0; i < candidate_count; i++) {
-			score = sm750_motion_score(m->source, sdev->shadow_source_snapshot,
-				width, height, SM750_DRM_MAX_WIDTH, content[i].x, content[i].y);
+			score = sm750_motion_score_rows(m->source, sdev->shadow_source_snapshot,
+				width, height, SM750_DRM_MAX_WIDTH, rows,
+				content[i].x, content[i].y);
 			if (score > best) { best = score; selected = i; }
 		}
 		if (best) {
 			dx = content[selected].x; dy = content[selected].y;
-			reuse = sm750_motion_build(m->source, sdev->shadow_source_snapshot,
-				width, height, SM750_DRM_MAX_WIDTH, ow, dx, dy,
+			reuse = sm750_motion_build_rows(m->source, sdev->shadow_source_snapshot,
+				width, height, SM750_DRM_MAX_WIDTH, ow, rows, dx, dy,
 				m->remainder, m->needed, m->plan);
 		}
 	}
@@ -347,6 +381,9 @@ static noinline_for_stack bool sm750_motion_frame(struct sm750_drm_device *sdev)
 	for (y = 0; y < height; y++) {
 		unsigned int x = 0;
 		const u32 *row = m->source + (size_t)y * SM750_DRM_MAX_WIDTH;
+
+		if (!rows[y])
+			continue;
 		while (x < ow) {
 			unsigned int start, end;
 			while (x < ow && m->needed[(size_t)y * ow + x] != 1) x++;
@@ -387,8 +424,9 @@ static noinline_for_stack bool sm750_motion_frame(struct sm750_drm_device *sdev)
 		atomic64_inc(&m->refinements);
 	}
 	for (y = 0; y < height; y++)
-		memcpy(sdev->shadow_source_snapshot + (size_t)y * SM750_DRM_MAX_WIDTH,
-			m->source + (size_t)y * SM750_DRM_MAX_WIDTH, width * sizeof(u32));
+		if (rows[y])
+			memcpy(sdev->shadow_source_snapshot + (size_t)y * SM750_DRM_MAX_WIDTH,
+				m->source + (size_t)y * SM750_DRM_MAX_WIDTH, width * sizeof(u32));
 	m->cursor = cursor;
 	return true;
 fail:

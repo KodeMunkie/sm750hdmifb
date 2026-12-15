@@ -43,6 +43,8 @@ class InstallerTests(unittest.TestCase):
     def command(self, *args, **kwargs):
         self.commands.append(args)
         output = "running\n" if args == ("systemctl", "show", "--property=SystemState", "--value") else ""
+        if args[:3] == ("modinfo", "-F", "depends"):
+            output = "drm_ttm_helper,drm_vram_helper\n"
         return subprocess.CompletedProcess(args, 0, output, "")
 
     def test_waits_for_original_logout(self):
@@ -54,6 +56,10 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(self.states, ["activating", "active"])
         self.assertIn(("systemctl", "stop", "display-manager.service"), self.commands)
         self.assertIn("motion_reuse=Y", next(c for c in self.commands if c[0] == "insmod"))
+        # Unloading drops helper modules, so they must be back before insmod.
+        names = [c[0] for c in self.commands]
+        self.assertEqual(self.commands[names.index("insmod") - 1],
+                         ("modprobe", "-a", "drm_ttm_helper", "drm_vram_helper"))
 
     def test_replacement_session_is_not_interrupted(self):
         with patch.object(installer, "session_properties", return_value=None), \

@@ -108,18 +108,41 @@ static inline unsigned int sm750_motion_candidates(
 /* needed: 0 = unchanged, 1 = exact upload, 2 = proposed motion copy.
  * Compare source pixels rather than trusting the compositor's damage bounds.
  */
-static inline void sm750_motion_damage(const u32 *now, const u32 *old,
+/* Optional row mask: rows[y] == 0 promises that row y of now equals old.
+ * Such rows contribute nothing to damage, scores, votes or plans, so every
+ * *_rows function skips them without reading now. A NULL mask means all rows.
+ * This lets the driver copy and compare only rows inside the current damage.
+ */
+static inline bool sm750_motion_row(const u8 *rows, unsigned int y)
+{
+	return !rows || rows[y];
+}
+
+static inline void sm750_motion_damage_rows(const u32 *now, const u32 *old,
 		unsigned int width, unsigned int height, unsigned int stride,
-		unsigned int output_width, unsigned int margin, bool force, u8 *needed)
+		unsigned int output_width, unsigned int margin, bool force,
+		const u8 *rows, u8 *needed)
 {
 	unsigned int x, y;
 
-	memset(needed, force ? 1 : 0, (size_t)output_width * height);
-	if (force)
-		return;
+	if (!rows) {
+		memset(needed, force ? 1 : 0, (size_t)output_width * height);
+		if (force)
+			return;
+	}
 	for (y = 0; y < height; y++) {
 		const u32 *n = now + (size_t)y * stride;
 		const u32 *o = old + (size_t)y * stride;
+
+		if (!sm750_motion_row(rows, y))
+			continue;
+		if (rows) {
+			/* Unmasked rows of needed are never read. */
+			memset(needed + (size_t)y * output_width, force ? 1 : 0,
+			       output_width);
+			if (force)
+				continue;
+		}
 		if (sm750_motion_equal(n, o, width))
 			continue;
 		x = 0;
@@ -141,8 +164,17 @@ static inline void sm750_motion_damage(const u32 *now, const u32 *old,
 	}
 }
 
-static inline unsigned int sm750_motion_score(const u32 *now, const u32 *old,
-		unsigned int width, unsigned int height, unsigned int stride, int dx, int dy)
+static inline void sm750_motion_damage(const u32 *now, const u32 *old,
+		unsigned int width, unsigned int height, unsigned int stride,
+		unsigned int output_width, unsigned int margin, bool force, u8 *needed)
+{
+	sm750_motion_damage_rows(now, old, width, height, stride, output_width,
+		margin, force, NULL, needed);
+}
+
+static inline unsigned int sm750_motion_score_rows(const u32 *now, const u32 *old,
+		unsigned int width, unsigned int height, unsigned int stride,
+		const u8 *rows, int dx, int dy)
 {
 	unsigned int score = 0;
 	int x, y, left = sm750_motion_max(dx, 0);
@@ -150,6 +182,8 @@ static inline unsigned int sm750_motion_score(const u32 *now, const u32 *old,
 
 	for (y = sm750_motion_max(dy, 0); y < sm750_motion_min(height, (int)height + dy); y += 16) {
 		const u32 *n = now + (size_t)y * stride;
+		if (!sm750_motion_row(rows, y))
+			continue;
 		const u32 *same = old + (size_t)y * stride;
 		const u32 *shifted = old + (size_t)(y - dy) * stride;
 		for (x = left; x + SM750_MOTION_MIN_RUN <= right; x += SM750_MOTION_MIN_RUN)
@@ -158,6 +192,12 @@ static inline unsigned int sm750_motion_score(const u32 *now, const u32 *old,
 				score++;
 	}
 	return score;
+}
+
+static inline unsigned int sm750_motion_score(const u32 *now, const u32 *old,
+		unsigned int width, unsigned int height, unsigned int stride, int dx, int dy)
+{
+	return sm750_motion_score_rows(now, old, width, height, stride, NULL, dx, dy);
 }
 
 static inline u32 sm750_motion_hash(const u32 *row)
@@ -213,9 +253,16 @@ static inline void sm750_motion_add_row(struct sm750_motion_index *index,
  * actual RGB pixels. Fixed index, 64 query rows, eight links per bucket and
  * eight returned vectors bound the work even on flat/repetitive images.
  */
-static inline unsigned int sm750_motion_content_candidates(
+static inline bool sm750_motion_row_same(const u32 *now, const u32 *old,
+		unsigned int width, unsigned int stride, const u8 *rows, unsigned int y)
+{
+	return !sm750_motion_row(rows, y) ||
+		sm750_motion_equal(now + (size_t)y * stride, old + (size_t)y * stride, width);
+}
+
+static inline unsigned int sm750_motion_content_candidates_rows(
 		const u32 *now, const u32 *old, unsigned int width,
-		unsigned int height, unsigned int stride,
+		unsigned int height, unsigned int stride, const u8 *rows,
 		struct sm750_motion_index *index, struct sm750_motion_vector *out)
 {
 	u32 power = 1;
@@ -226,11 +273,12 @@ static inline unsigned int sm750_motion_content_candidates(
 	    !height || height > 1152 || width > stride) return 0;
 	for (y = 0; y < height; y += step) {
 		unsigned int first = y, end = sm750_motion_min(y + step, height), last = end;
-		while (first < end && sm750_motion_equal(now + (size_t)first * stride,
-			old + (size_t)first * stride, width)) first++;
+		while (first < end && sm750_motion_row_same(now, old, width, stride, rows, first))
+			first++;
 		if (first == end) continue;
-		while (last > first + 1 && sm750_motion_equal(now + (size_t)(last - 1) * stride,
-			old + (size_t)(last - 1) * stride, width)) last--;
+		while (last > first + 1 &&
+		       sm750_motion_row_same(now, old, width, stride, rows, last - 1))
+			last--;
 		sm750_motion_add_row(index, first, height);
 		sm750_motion_add_row(index, first + 1, height);
 		sm750_motion_add_row(index, last - 1, height);
@@ -264,6 +312,9 @@ static inline unsigned int sm750_motion_content_candidates(
 		u32 hash;
 
 		y = index->rows[i];
+		/* Neighbouring query rows may be outside the mask; they are unchanged. */
+		if (!sm750_motion_row(rows, y))
+			continue;
 		row = now + (size_t)y * stride;
 		same = old + (size_t)y * stride;
 		hash = sm750_motion_hash(row);
@@ -298,6 +349,15 @@ static inline unsigned int sm750_motion_content_candidates(
 	return n;
 }
 
+static inline unsigned int sm750_motion_content_candidates(
+		const u32 *now, const u32 *old, unsigned int width,
+		unsigned int height, unsigned int stride,
+		struct sm750_motion_index *index, struct sm750_motion_vector *out)
+{
+	return sm750_motion_content_candidates_rows(now, old, width, height,
+		stride, NULL, index, out);
+}
+
 /* Signed nearest rounding with a retained rational remainder. */
 static inline int sm750_motion_displacement(int dx, unsigned int width,
 		unsigned int output_width, int *remainder)
@@ -310,10 +370,10 @@ static inline int sm750_motion_displacement(int dx, unsigned int width,
 	return physical;
 }
 
-static inline bool sm750_motion_build(const u32 *now, const u32 *old,
+static inline bool sm750_motion_build_rows(const u32 *now, const u32 *old,
 		unsigned int width, unsigned int height, unsigned int stride,
-		unsigned int output_width, int dx, int dy, int remainder,
-		u8 *needed, struct sm750_motion_plan *plan)
+		unsigned int output_width, const u8 *rows, int dx, int dy,
+		int remainder, u8 *needed, struct sm750_motion_plan *plan)
 {
 	int x, y, physical_dx;
 	unsigned int i;
@@ -330,6 +390,9 @@ static inline bool sm750_motion_build(const u32 *now, const u32 *old,
 		const u32 *shifted = old + (size_t)(y - dy) * stride;
 		int right = sm750_motion_min(width, (int)width + dx);
 
+		/* An unchanged row cannot contain a changed run. */
+		if (!sm750_motion_row(rows, y))
+			continue;
 		x = sm750_motion_max(dx, 0);
 		while (x < right) {
 			int start, x1, x2;
@@ -377,5 +440,14 @@ static inline bool sm750_motion_build(const u32 *now, const u32 *old,
 			memset(needed + (size_t)row * output_width + r->x1, 2, r->x2 - r->x1);
 	}
 	return true;
+}
+
+static inline bool sm750_motion_build(const u32 *now, const u32 *old,
+		unsigned int width, unsigned int height, unsigned int stride,
+		unsigned int output_width, int dx, int dy, int remainder,
+		u8 *needed, struct sm750_motion_plan *plan)
+{
+	return sm750_motion_build_rows(now, old, width, height, stride,
+		output_width, NULL, dx, dy, remainder, needed, plan);
 }
 #endif

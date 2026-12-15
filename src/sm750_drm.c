@@ -197,6 +197,7 @@ static bool async_updates = SM750_DRM_DEFAULT_ASYNC_UPDATES;
 static bool backbuffer_staging = true;
 static unsigned int dma_batch_rows = 16;
 static bool staging_timing;
+static bool triple_buffer = true;
 #ifndef SM750_DRM_DEFAULT_MOTION_REUSE
 #define SM750_DRM_DEFAULT_MOTION_REUSE 0
 #endif
@@ -218,6 +219,9 @@ module_param(async_updates, bool, 0444);
 module_param(backbuffer_staging, bool, 0444);
 module_param(dma_batch_rows, uint, 0644);
 module_param(staging_timing, bool, 0644);
+module_param(triple_buffer, bool, 0644);
+MODULE_PARM_DESC(triple_buffer,
+	"Prepare the next complete frame while the last one waits for vblank (default on)");
 MODULE_PARM_DESC(dma_batch_rows,
 	"DMA batch rows, sampled per update and clamped to 1-128 (default 16)");
 MODULE_PARM_DESC(staging_timing,
@@ -254,6 +258,8 @@ struct sm750_motion_state {
 	struct sm750_motion_plan *plan;
 	struct sm750_motion_index *index;
 	struct delayed_work refine_work;
+	/* Rows that may differ from the source snapshot this frame. */
+	u8 rows[SM750_DRM_MAX_HEIGHT];
 	unsigned long deadline, content_deadline;
 	u64 cursor;
 	int dx, dy, remainder;
@@ -315,7 +321,9 @@ struct sm750_drm_device {
 	u32 shadow_upload_offset;
 	u32 scanout_offset;
 	u32 backbuffer_offset;
+	u32 spare_offset;
 	u32 scanout_frame_size;
+	u64 flip_queued_ns;
 	unsigned int dma_fill_index;
 	unsigned int dma_active_index;
 	struct drm_rect async_damage[SM750_DRM_MAX_DAMAGE_RECTS];
@@ -347,10 +355,14 @@ struct sm750_drm_device {
 	bool shadow_dma_broken;
 	bool dma_irq_enabled;
 	bool dma_irq_armed;
+	/* DMA matched CPU uploads in the load-time off-screen comparison. */
+	bool dma_row_upload;
 	bool dma_active;
 	bool backbuffer_available;
 	bool backbuffer_ready;
 	bool backbuffer_mirror;
+	bool spare_available;
+	bool flip_pending;
 	u32 dma_irq_mask_saved;
 	bool shadow_write_pending;
 	bool async_source_valid;
@@ -1372,15 +1384,11 @@ static int sm750_program_mode(struct sm750_drm_device *sdev,
 static void sm750_dma_irq_disable(void *data)
 {
 	struct sm750_drm_device *sdev = data;
-	u32 mask;
 
 	if (!sdev->dma_irq_enabled)
 		return;
 	WRITE_ONCE(sdev->dma_irq_armed, false);
-	mask = peek32(INT_MASK);
-	mask &= ~INT_MASK_DMA1;
-	mask |= sdev->dma_irq_mask_saved & INT_MASK_DMA1;
-	poke32(INT_MASK, mask);
+	poke32(INT_MASK, sdev->dma_irq_mask_saved);
 	sdev->dma_irq_enabled = false;
 }
 
@@ -1401,6 +1409,8 @@ static irqreturn_t sm750_dma_irq_handler(int irq, void *data)
 		return IRQ_NONE;
 	writel(control & ~DMA_ABORT_INTERRUPT_INT_1,
 	       sdev->regs + DMA_ABORT_INTERRUPT);
+	/* Flush the acknowledgement so the level interrupt drops before return. */
+	readl(sdev->regs + DMA_ABORT_INTERRUPT);
 	if (READ_ONCE(sdev->dma_irq_armed))
 		complete(&sdev->dma_completion);
 	return IRQ_HANDLED;
@@ -1410,6 +1420,10 @@ static int sm750_dma_irq_init(struct sm750_drm_device *sdev)
 {
 	int ret;
 
+	/*
+	 * Use INTx, the only interrupt the datasheet describes. The card also
+	 * advertises MSI, but sent no message while INT_STATUS showed DMA1.
+	 */
 	if (!sdev->pdev->irq)
 		return -ENXIO;
 	init_completion(&sdev->dma_completion);
@@ -1419,7 +1433,8 @@ static int sm750_dma_irq_init(struct sm750_drm_device *sdev)
 	if (ret)
 		return ret;
 	sdev->dma_irq_mask_saved = peek32(INT_MASK);
-	poke32(INT_MASK, sdev->dma_irq_mask_saved | INT_MASK_DMA1);
+	/* The handler services DMA1 only; any other source would hold INTx active. */
+	poke32(INT_MASK, INT_MASK_DMA1);
 	sdev->dma_irq_enabled = true;
 	ret = devm_add_action_or_reset(&sdev->pdev->dev,
 				       sm750_dma_irq_disable, sdev);
@@ -1512,6 +1527,15 @@ static int sm750_dma_wait_active(struct sm750_drm_device *sdev)
 	}
 	control = peek32(DMA_ABORT_INTERRUPT);
 	if (irq_completion && (control & DMA_ABORT_INTERRUPT_INT_1)) {
+		u16 pci_command = 0, pci_status = 0;
+
+		/* Read before acknowledging, while the completion is pending. */
+		pci_read_config_word(sdev->pdev, PCI_COMMAND, &pci_command);
+		pci_read_config_word(sdev->pdev, PCI_STATUS, &pci_status);
+		drm_info(&sdev->drm,
+			 "DMA1 IRQ diagnosis: irq=%u status=%08x mask=%08x misc=%08x pci_command=%04x pci_status=%04x\n",
+			 sdev->pdev->irq, peek32(INT_STATUS), peek32(INT_MASK),
+			 peek32(MISC_CTRL), pci_command, pci_status);
 		poke32(DMA_ABORT_INTERRUPT,
 			control & ~DMA_ABORT_INTERRUPT_INT_1);
 		drm_info(&sdev->drm,
@@ -1577,12 +1601,26 @@ static void sm750_dma_drain(struct sm750_drm_device *sdev)
 	sm750_dma_complete_active(sdev);
 }
 
+/*
+ * RGB565 rows narrower than 2048 pixels fall below shadow_dma_min_bytes. Batch
+ * complete rows anyway once interrupts work and DMA is not slower: with polling
+ * the CPU would only exchange waiting on the link for waiting on the engine.
+ */
+static bool sm750_dma_narrow_row(const struct sm750_drm_device *sdev, size_t size)
+{
+	return sdev->dma_irq_enabled && sdev->dma_row_upload && sdev->rgb565 &&
+		size == sdev->scanout_pitch &&
+		size < SM750_DRM_DMA_BATCH_ROW_SIZE &&
+		shadow_dma_min_bytes <= SM750_DRM_DMA_BATCH_ROW_SIZE;
+}
+
 static void sm750_shadow_upload_one(struct sm750_drm_device *sdev,
 				    u32 destination, const void *source,
 				    size_t size)
 {
+	bool narrow_row = sm750_dma_narrow_row(sdev, size);
 	bool dma_eligible = sdev->shadow_dma_enabled &&
-		size >= shadow_dma_min_bytes &&
+		(size >= shadow_dma_min_bytes || narrow_row) &&
 		size <= SM750_DRM_DMA_STAGING_SIZE &&
 		IS_ALIGNED(destination, sizeof(u32)) &&
 		IS_ALIGNED(size, sizeof(u32));
@@ -1612,7 +1650,7 @@ static void sm750_shadow_upload_one(struct sm750_drm_device *sdev,
 
 	if (dma_eligible) {
 		memcpy(sdev->dma_staging[sdev->dma_fill_index], source, size);
-		if (size == SM750_DRM_DMA_BATCH_ROW_SIZE) {
+		if (size == SM750_DRM_DMA_BATCH_ROW_SIZE || narrow_row) {
 			sdev->dma_pending_destination = destination;
 			sdev->dma_pending_size = size;
 			if (size >= sdev->dma_batch_limit)
@@ -1657,6 +1695,45 @@ static void sm750_shadow_finish_uploads(struct sm750_drm_device *sdev)
 	if (sdev->shadow_write_pending)
 		wmb();
 	sdev->shadow_write_pending = false;
+}
+
+/* Compare one default-sized batch per method in unused VRAM, before any mode. */
+static int sm750_dma_compare(struct sm750_drm_device *sdev)
+{
+	const size_t size = 16 * SM750_DRM_DMA_BATCH_ROW_SIZE;
+	u32 destination = ALIGN_DOWN(sdev->cursor_offset - size, 16);
+	u64 dma_ns = 0, cpu_ns = 0, started;
+	unsigned int i;
+	int ret;
+
+	sdev->dma_row_upload = false;
+	if (!sdev->dma_irq_enabled)
+		return 0;
+	memset(sdev->dma_staging[0], 0, size);
+	for (i = 0; i < 8; i++) {
+		started = ktime_get_ns();
+		memcpy_toio(sdev->vram + destination, sdev->dma_staging[0], size);
+		wmb();
+		/* A read cannot pass the posted writes, so it ends the transfer. */
+		readl(sdev->vram + destination + size - sizeof(u32));
+		cpu_ns += ktime_get_ns() - started;
+
+		started = ktime_get_ns();
+		ret = sm750_dma_start(sdev, 0, destination, size);
+		if (!ret)
+			ret = sm750_dma_wait_active(sdev);
+		if (ret)
+			return ret;
+		dma_ns += ktime_get_ns() - started;
+	}
+	/* Delivery may have failed part-way and selected polling. */
+	sdev->dma_row_upload = sdev->dma_irq_enabled && dma_ns <= cpu_ns;
+	drm_info(&sdev->drm,
+		 "off-screen upload rates: DMA1 %llu MB/s, CPU %llu MB/s; rows below 2048 pixels use %s\n",
+		 div64_u64((u64)size * i * 1000, max_t(u64, dma_ns, 1)),
+		 div64_u64((u64)size * i * 1000, max_t(u64, cpu_ns, 1)),
+		 sdev->dma_row_upload ? "DMA1" : "CPU");
+	return 0;
 }
 
 static int sm750_dma_init(struct sm750_drm_device *sdev)
@@ -1741,6 +1818,8 @@ static int sm750_dma_init(struct sm750_drm_device *sdev)
 		  SM750_DRM_DMA_GUARD_WORDS * sizeof(u32), 0,
 		  SM750_DRM_DMA_TEST_SIZE +
 		  2 * SM750_DRM_DMA_GUARD_WORDS * sizeof(u32));
+	if (!ret)
+		ret = sm750_dma_compare(sdev);
 	if (ret) {
 		sm750_dma_abort(sdev);
 		sm750_enable_dma(0);
@@ -2348,19 +2427,79 @@ static bool sm750_begin_staged_frame(struct sm750_drm_device *sdev,
 	return true;
 }
 
-static bool sm750_present_staged_frame(struct sm750_drm_device *sdev)
+static int sm750_flip_wait(struct sm750_drm_device *sdev)
 {
 	u32 address;
-	u32 old_scanout;
-	u64 uploaded_ns = ktime_get_ns();
-	int ret;
 
-	mutex_lock(&sdev->mode_lock);
-	poke32(SM750_DRM_FB_ADDRESS, SM750_DRM_FB_ADDRESS_STATUS |
-	       (sdev->backbuffer_offset & SM750_DRM_FB_ADDRESS_MASK));
-	ret = readl_poll_timeout(sdev->regs + SM750_DRM_FB_ADDRESS, address,
+	return readl_poll_timeout(sdev->regs + SM750_DRM_FB_ADDRESS, address,
 			 !(address & SM750_DRM_FB_ADDRESS_STATUS), 100,
 			 SM750_DRM_FLIP_TIMEOUT_US);
+}
+
+/* Either of two buffers may be on screen: stop flipping and write to both. */
+static void sm750_flip_failed(struct sm750_drm_device *sdev)
+{
+	drm_err_ratelimited(&sdev->drm,
+		"full-frame backbuffer flip timed out; disabling flips and mirroring updates\n");
+	if (sdev->flip_pending) {
+		/* The queued frame, or the one it was replacing, is on screen. */
+		sdev->backbuffer_offset = sdev->spare_offset;
+		sdev->flip_pending = false;
+	}
+	sdev->spare_available = false;
+	sdev->backbuffer_ready = false;
+	sdev->backbuffer_mirror = true;
+	sdev->shadow_upload_offset = sdev->scanout_offset;
+	sdev->shadow_source_snapshot_valid = false;
+	sdev->rgb565_scanout_snapshot_valid = false;
+}
+
+/*
+ * Notice a queued flip that never happened even if no complete frame follows.
+ * Returns false when the caller must repaint the whole screen.
+ */
+static bool sm750_flip_settle(struct sm750_drm_device *sdev)
+{
+	if (!sdev->flip_pending)
+		return true;
+	if (!(readl(sdev->regs + SM750_DRM_FB_ADDRESS) &
+	      SM750_DRM_FB_ADDRESS_STATUS)) {
+		sdev->flip_pending = false;
+		return true;
+	}
+	if (ktime_get_ns() - sdev->flip_queued_ns <
+	    SM750_DRM_FLIP_TIMEOUT_US * 1000ULL)
+		return true;
+	sm750_flip_failed(sdev);
+	return false;
+}
+
+/*
+ * scanout_offset always names the newest complete frame, even while its flip is
+ * still pending, so direct updates and motion copies use current pixels. With a
+ * third buffer the worker need not wait for that flip: backbuffer_offset is
+ * already free, and spare_offset may stay on screen until the flip completes.
+ */
+static bool sm750_present_staged_frame(struct sm750_drm_device *sdev)
+{
+	u32 old_scanout;
+	u64 uploaded_ns = ktime_get_ns();
+	bool queue = READ_ONCE(triple_buffer) && sdev->spare_available;
+	int ret = 0;
+
+	mutex_lock(&sdev->mode_lock);
+	if (sdev->flip_pending) {
+		/* One flip at a time; this also releases spare_offset. */
+		ret = sm750_flip_wait(sdev);
+		if (!ret)
+			sdev->flip_pending = false;
+	}
+	if (!ret) {
+		poke32(SM750_DRM_FB_ADDRESS, SM750_DRM_FB_ADDRESS_STATUS |
+		       (sdev->backbuffer_offset & SM750_DRM_FB_ADDRESS_MASK));
+		if (!queue)
+			ret = sm750_flip_wait(sdev);
+	}
 	mutex_unlock(&sdev->mode_lock);
 	if (sdev->staging_measure)
 		drm_info(&sdev->drm,
@@ -2370,19 +2509,20 @@ static bool sm750_present_staged_frame(struct sm750_drm_device *sdev)
 			 div_u64(uploaded_ns - sdev->staging_started_ns, 1000),
 			 div_u64(ktime_get_ns() - uploaded_ns, 1000), !ret);
 	if (ret) {
-		drm_err_ratelimited(&sdev->drm,
-			"full-frame backbuffer flip timed out; disabling flips and mirroring updates\n");
-		sdev->backbuffer_ready = false;
-		sdev->backbuffer_mirror = true;
-		sdev->shadow_upload_offset = sdev->scanout_offset;
-		sdev->shadow_source_snapshot_valid = false;
-		sdev->rgb565_scanout_snapshot_valid = false;
+		sm750_flip_failed(sdev);
 		return false;
 	}
 
 	old_scanout = sdev->scanout_offset;
 	sdev->scanout_offset = sdev->backbuffer_offset;
-	sdev->backbuffer_offset = old_scanout;
+	if (queue) {
+		sdev->backbuffer_offset = sdev->spare_offset;
+		sdev->spare_offset = old_scanout;
+		sdev->flip_queued_ns = ktime_get_ns();
+		sdev->flip_pending = true;
+	} else {
+		sdev->backbuffer_offset = old_scanout;
+	}
 	sdev->shadow_upload_offset = sdev->scanout_offset;
 	return true;
 }
@@ -2554,7 +2694,13 @@ static void sm750_async_shadow_work(struct work_struct *work)
 		mutex_unlock(&sdev->async_lock);
 
 		mutex_lock(&sdev->shadow_lock);
-		if (sm750_motion_frame(sdev)) {
+		if (!sm750_flip_settle(sdev)) {
+			rects[0] = (struct drm_rect){ 0, 0,
+				sdev->shadow_source_width,
+				sdev->shadow_source_height };
+			count = 1;
+		}
+		if (sm750_motion_frame(sdev, rects, count)) {
 			mutex_unlock(&sdev->shadow_lock);
 			continue;
 		}
@@ -3075,6 +3221,9 @@ static void sm750_pipe_enable(struct drm_simple_display_pipe *pipe,
 		sdev->backbuffer_ready = false;
 		sdev->backbuffer_available = false;
 		sdev->backbuffer_mirror = false;
+		sdev->spare_available = false;
+		sdev->flip_pending = false;
+		sdev->spare_offset = 0;
 		sdev->scanout_offset = 0;
 		sdev->shadow_upload_offset = 0;
 		sdev->softscale_active = sm750_mode_is_softscaled(
@@ -3107,6 +3256,11 @@ static void sm750_pipe_enable(struct drm_simple_display_pipe *pipe,
 				sdev->backbuffer_offset <= sdev->cursor_offset &&
 				sdev->scanout_frame_size <=
 					sdev->cursor_offset - sdev->backbuffer_offset;
+			if (sdev->backbuffer_available && sdev->shadow_workqueue &&
+			    3ULL * sdev->backbuffer_offset <= sdev->cursor_offset) {
+				sdev->spare_offset = 2 * sdev->backbuffer_offset;
+				sdev->spare_available = true;
+			}
 		}
 		offset = 0;
 		damage.x1 = 0;
@@ -3147,8 +3301,10 @@ static void sm750_pipe_enable(struct drm_simple_display_pipe *pipe,
 		}
 		if (sdev->backbuffer_ready)
 			drm_info(&sdev->drm,
-				 "full-frame backbuffer staging enabled (%u bytes per buffer)\n",
-				 sdev->scanout_frame_size);
+				 "full-frame backbuffer staging enabled (%u bytes per buffer, triple buffering %s)\n",
+				 sdev->scanout_frame_size,
+				 !sdev->spare_available ? "unavailable" :
+				 READ_ONCE(triple_buffer) ? "on" : "off");
 		drm_crtc_vblank_on(&pipe->crtc);
 		sm750_arm_vblank_event(pipe);
 		return;
@@ -3164,6 +3320,8 @@ fail:
 	sdev->backbuffer_available = false;
 	sdev->backbuffer_ready = false;
 	sdev->backbuffer_mirror = false;
+	sdev->spare_available = false;
+	sdev->flip_pending = false;
 	sdev->shadow_upload_offset = 0;
 	drm_err(&sdev->drm, "failed to enable HDMI mode: %d\n", ret);
 }
@@ -3236,6 +3394,8 @@ static void sm750_pipe_disable(struct drm_simple_display_pipe *pipe)
 	sdev->backbuffer_available = false;
 	sdev->backbuffer_ready = false;
 	sdev->backbuffer_mirror = false;
+	sdev->spare_available = false;
+	sdev->flip_pending = false;
 	sdev->shadow_upload_offset = 0;
 }
 
@@ -3392,7 +3552,8 @@ static int sm750_modeset_init(struct sm750_drm_device *sdev)
 	drm->mode_config.max_width = SM750_DRM_MAX_WIDTH;
 	drm->mode_config.max_height = SM750_DRM_MAX_HEIGHT;
 	drm->mode_config.preferred_depth = 24;
-	drm->mode_config.prefer_shadow = 1;
+	/* Shadow-scanout buffers are already cached system memory. */
+	drm->mode_config.prefer_shadow = !sdev->shadow_scanout;
 
 	ret = drm_connector_init(drm, &sdev->connector, &sm750_connector_funcs,
 				 DRM_MODE_CONNECTOR_HDMIA);

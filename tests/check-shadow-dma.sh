@@ -25,7 +25,7 @@ for requirement in \
 	'size_t dma_batch_limit;' \
 	'destination == sdev->dma_pending_destination +' \
 	'sdev->dma_pending_size + size <= sdev->dma_batch_limit' \
-	'if (size == SM750_DRM_DMA_BATCH_ROW_SIZE)' \
+	'if (size == SM750_DRM_DMA_BATCH_ROW_SIZE || narrow_row)' \
 	'sm750_dma_submit_pending(sdev);' \
 	'sm750_dma_complete_active(sdev);' \
 	'sdev->dma_fill_index ^= 1;' \
@@ -59,6 +59,15 @@ for requirement in 'poke32(PCI_MASTER_BASE' 'poke32(DMA_1_SOURCE' \
 		'sdev->dma_active = true;' 'return 0;'; do
 	grep -F "$requirement" <<<"$start_body" >/dev/null || {
 		echo "DMA start does not select and launch a staging buffer" >&2
+		exit 1
+	}
+done
+
+# The DMA1 completion source is bit 9 in datasheet 1.4; bit 10 is reserved.
+for register in INT_STATUS INT_MASK; do
+	grep -E "^#define ${register}_DMA1[[:space:]]+BIT\\(9\\)$" \
+		"$project_dir/src/ddk750_reg.h" >/dev/null || {
+		echo "Wrong DMA1 interrupt bit in $register" >&2
 		exit 1
 	}
 done

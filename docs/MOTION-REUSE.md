@@ -162,3 +162,31 @@ The same review also separated visible output width from padded VRAM pitch:
 1366-pixel rows use a 1368-pixel memory stride. Reuse now copies and compares
 only visible pixels while preserving that stride. The current 1920-pixel mode
 has no such padding; its observed failure was the missing cursor hint.
+
+## Cost fix: 12 December 2026
+
+The worker previously copied and compared the entire source image for every
+update, before the ordinary path ran, even for a one-cell text cursor. At
+2464x1080 that is roughly 10.6 MB copied while holding `async_lock` (which also
+stalls Xorg's DirtyFB ioctl), about 21 MB compared and a 2.2 MB memset per
+update. On the live desktop reuse had not fired once, so all of that was
+overhead.
+
+The motion pass now receives the worker's damage rectangles:
+
+- Damage whose area, scaled to output pixels, is below `SM750_MOTION_MIN_PIXELS`
+  returns to the ordinary path immediately, without copying or comparing
+  anything, unless an approximate frame is awaiting refinement.
+- Otherwise only damaged rows are copied, compared, searched, uploaded and
+  written back to the source snapshot. Rows outside the damage already equal
+  the snapshot, the same invariant the ordinary path relies on. Each planner
+  function skips them, and because they cannot contribute damage, scores,
+  votes or plan rows, results are unchanged. Refinement still covers every row.
+- Exact repair after a failure now repaints from the complete mailbox source,
+  as ordinary updates do, because the motion copy holds only damaged rows.
+
+The planner test checks that masked and unmasked results are identical with
+unmasked rows poisoned. The worker test checks that small damage never touches
+the motion copy, and that cursor-hinted and source-only moves reported as
+partial damage reuse pixels without reading rows outside that damage. These are
+offline checks, not hardware measurements.

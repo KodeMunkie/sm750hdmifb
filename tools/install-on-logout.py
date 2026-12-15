@@ -260,6 +260,10 @@ def activate(stage):
     run("systemctl", "stop", "display-manager.service")
     try:
         unload(device)
+        # modprobe -r also drops unused helper modules; insmod does not load them.
+        depends = run("modinfo", "-F", "depends", str(stage / "candidate.ko")).stdout.strip()
+        if depends:
+            run("modprobe", "-a", *depends.split(","))
         run("insmod", str(stage / "candidate.ko"), *metadata["parameters"], "motion_reuse=Y")
         run("udevadm", "settle", "--timeout=10")
         run("systemctl", "start", "display-manager.service")

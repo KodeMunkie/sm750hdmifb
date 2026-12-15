@@ -14,10 +14,9 @@ grep -F 'BusID "PCI:1:2:0"' "$config" >/dev/null
 grep -F 'Option "kmsdev" "/dev/dri/by-path/pci-0000:01:02.0-card"' \
 	"$config" >/dev/null
 grep -F 'Option "AccelMethod" "none"' "$config" >/dev/null
-grep -F 'Option "ShadowFB" "true"' "$config" >/dev/null
-if grep -E 'Option "(SWcursor|DoubleShadow)" "true"' "$config" \
+if grep -E 'Option "(SWcursor|DoubleShadow|ShadowFB)" ' "$config" \
 		>/dev/null ||
-	grep -E 'Option "(SWcursor|DoubleShadow)" "true"' \
+	grep -E 'Option "(SWcursor|DoubleShadow|ShadowFB)" ' \
 		"$project_dir/packaging/20-sm750hdmidrm.conf" >/dev/null; then
 	echo "Xorg configuration overrides a kernel-controlled feature." >&2
 	exit 1

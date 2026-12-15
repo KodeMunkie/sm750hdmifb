@@ -55,7 +55,6 @@ Section "Device"
     BusID "$xorg_busid"
     Option "kmsdev" "/dev/dri/by-path/pci-${bdf}-card"
     Option "AccelMethod" "none"
-    Option "ShadowFB" "true"
 EndSection
 
 Section "Monitor"
