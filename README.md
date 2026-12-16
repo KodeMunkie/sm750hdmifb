@@ -1,16 +1,57 @@
 <!-- SPDX-License-Identifier: GPL-2.0-only -->
 # SM750 HDMI DRM Driver
 
-**Push this card to real 2048-wide output or a software-scaled 2560x1080
-ultrawide desktop, with bandwidth-saving colour conversion and update
-optimisations for smoother performance.**
+**Get a smoother, sharper desktop from the cheap single-HDMI `SE-DP750A-HDMI`
+PCIe card on Linux, including on ultrawide monitors.**
 
-Linux display driver for the single-HDMI `SE-DP750A-HDMI` PCIe card.
+<a href="docs/images/desktop-2560x1080-physical.jpg"><img src="docs/images/desktop-2560x1080-physical.jpg" alt="A Linux desktop from the SM750 card filling a 2560x1080 ultrawide monitor" width="100%"></a>
 
-> **Experimental:** this driver is for one specific SM750 board. Optional modes
-> can exceed published GPU or monitor clock limits and may produce no signal,
-> distortion, or an unstable display. Keep SSH or another recovery route
-> available when trying non-EDID modes.
+*A 2560x1080 ultrawide monitor running from this card at 75 Hz.*
+
+## What you get
+
+- **Ultrawide support.** The card can only output 2048 pixels across. The driver
+  can squeeze a wider desktop to fit, and your monitor stretches it back out.
+- **Smoother window dragging and scrolling.** Anything already on screen is moved
+  inside the card instead of being sent again.
+- **Less waiting on a slow card.** Only the parts of the screen that changed are
+  sent.
+- **Good colour using half the data.** A fine dot pattern, called dithering,
+  hides most of the colour lost by sending 16-bit colour instead of 32-bit.
+- **Smoother full-screen video.** The next frame is prepared while the current
+  one waits to be shown.
+- **Little to set up.** It uses the modes your monitor advertises, and DKMS
+  rebuilds it when you install a new kernel.
+
+These are all on by default except ultrawide support, which you
+[turn on yourself](#ultrawide-scaling).
+
+### How ultrawide works
+
+| 1. Your desktop | 2. Squeezed to fit the card | 3. Stretched by the monitor |
+|:---:|:---:|:---:|
+| <a href="docs/images/desktop-2464x1080-logical.png"><img src="docs/images/desktop-2464x1080-logical.png" alt="The original 2464x1080 desktop" width="250"></a> | <a href="docs/images/desktop-2048x1080-scanout.png"><img src="docs/images/desktop-2048x1080-scanout.png" alt="The same desktop squeezed to 2048x1080" width="208"></a> | <a href="docs/images/desktop-2560x1080-physical.jpg"><img src="docs/images/desktop-2560x1080-physical.jpg" alt="The monitor stretching the picture across its 2560x1080 panel" width="250"></a> |
+| 2464x1080 | 2048x1080 | 2560x1080 |
+
+The middle picture is meant to look squashed. Your monitor needs a setting that
+stretches the picture to fill the screen, often called **Full Wide** or
+**Stretch**. Click a picture to see it full size.
+
+### Good to know
+
+- **It only supports this one card.** [Check yours](#is-my-card-supported) before
+  installing.
+- **There is no 3D acceleration.** Your CPU draws everything, so games are not a
+  good fit and full-screen video can drop frames.
+- **The hardware cursor does not work.** Your desktop draws the mouse pointer
+  itself instead, so it looks normal but may lag when the computer is busy.
+  [Why](#hardware-cursor).
+
+> **Production ready** for the one SM750 board described below, using the modes
+> its monitor advertises. Optional modes are still experimental: they can exceed
+> published GPU or monitor clock limits and may produce no signal, distortion,
+> or an unstable display. Keep SSH or another recovery route available when
+> trying non-EDID modes.
 
 ## Is my card supported?
 
@@ -36,7 +77,7 @@ git clone https://github.com/KodeMunkie/sm750hdmifb.git
 cd sm750hdmifb
 make check
 ./build-package.sh
-sudo apt install ./dist/sm750hdmifb_0.6.0_all.deb
+sudo apt install ./dist/sm750hdmifb_1.0.0_all.deb
 sudo reboot
 ```
 
@@ -80,18 +121,19 @@ By default the driver:
 
 - Uses monitor EDID modes
 - Uses dithered 16-bit RGB565 scanout
-- Uses a hardware cursor
 - Coalesces updates on a worker
 - Sends only the pixels that changed since the last update
 - Prepares full-screen updates off-screen with
   [triple buffering](#triple-buffering)
-- Uploads rows in batches with DMA at 2048-wide output, and with the CPU at
-  narrower widths unless [DMA interrupts work](#dma-and-interrupts)
-- Falls back safely if DMA fails
+- Uploads with the CPU, which is faster for full-screen changes than
+  [this card's DMA](#dma-and-interrupts)
+
+The release notes explain
+[why these defaults were chosen](docs/RELEASE-NOTES.md#why-these-defaults).
 
 Applications still render in 32-bit colour. Immediately before upload, the
 driver converts changed screen regions to RGB565 and applies KodeMunkie's
-ordered dither with a 94% green-channel correction. This is the default because
+ordered dither, with optional red, green and blue adjustment. This is the default because
 the SM750 framebuffer is reached over a PCIe 1.1 x1 link. At the higher
 resolutions that link cannot provide responsive full-screen 32-bit updates:
 XRGB8888 sends four bytes per output pixel, while RGB565 sends two. Dithered
@@ -101,18 +143,18 @@ the apparent colour detail.
 Common kernel or GRUB options are:
 
 The table omits the common `sm750hdmidrm.` prefix to keep it readable. For
-example, enter `enable_dma=0` as `sm750hdmidrm.enable_dma=0` in GRUB.
+example, enter `sharpen=1` as `sm750hdmidrm.sharpen=1` in GRUB.
 
 | Option and default | When to specify it | Effect and tradeoff |
 |---|---|---|
-| `scanout_format=rgb565-bbdither`<br>Default: `rgb565-bbdither` | No need; this is the recommended default | Dithered 16-bit scanout with green correction |
-| `scanout_format=xrgb8888`<br>Default: `rgb565-bbdither` | Only for 32-bit scanout | Disables RGB565, dither and green correction; doubles upload traffic and can lag at high resolutions |
-| `scanout_format=rgb565`<br>Default: `rgb565-bbdither` | Only for plain RGB565 | Disables the dither and green correction, reducing colour quality |
-| `dither_green_gain=94`<br>Default: `94` | No need; correction is on by default | Enables the tuned green correction while dithering |
-| `dither_green_gain=100`<br>Default: `94` | To turn green correction off | Keeps the dither but may produce a greener colour balance |
-| `enable_dma=1`<br>Default: `1` | No need; DMA is on by default | Verified batched DMA uploads with automatic CPU fallback; see [DMA and interrupts](#dma-and-interrupts) |
-| `enable_dma=0`<br>Default: `1` | To disable DMA | Forces CPU uploads. Worth trying if 2048-wide output feels sluggish |
-| `disable_hardware_cursor=1`<br>Default: `0` | For the software cursor fallback | Disables the hardware cursor and may reduce cursor responsiveness |
+| `scanout_format=rgb565-bbdither`<br>Default: `rgb565-bbdither` | No need; this is the recommended default | Dithered 16-bit scanout |
+| `scanout_format=xrgb8888`<br>Default: `rgb565-bbdither` | Only for 32-bit scanout | Disables RGB565, dither and colour adjustment; doubles upload traffic and can lag at high resolutions |
+| `scanout_format=rgb565`<br>Default: `rgb565-bbdither` | Only for plain RGB565 | Disables the dither and colour adjustment, reducing colour quality |
+| `dither_red_gain=0..100`<br>Default: `100` | If the picture looks too red | Percentage of red to keep while dithering; lower values reduce it |
+| `dither_green_gain=0..100`<br>Default: `100` | If the picture looks too green; try `94` | Percentage of green to keep while dithering; lower values reduce it |
+| `dither_blue_gain=0..100`<br>Default: `100` | If the picture looks too blue | Percentage of blue to keep while dithering; lower values reduce it |
+| `enable_dma=1`<br>Default: `0` | To try DMA on a slow or power-saving CPU | Uploads through the card's DMA engine, which is usually slower. Falls back to the CPU if DMA fails; see [DMA and interrupts](#dma-and-interrupts) |
+| `disable_hardware_cursor=1`<br>Default: `0` | No need; the [hardware cursor](#hardware-cursor) does not currently work | No visible difference at present |
 | `edid_only=0`<br>Default: `1` | Required for the driver catalogue and ultrawide modes | **DANGEROUS: STOPS EDID RESTRICTING MODES AND CLOCKS THE MONITOR MAY NOT SUPPORT** |
 | `softscale_wide=1`<br>Default: `0` | Required for 2464x1080 and 2560x1080; also set `edid_only=0` | **DANGEROUS / EXPERIMENTAL: ENABLES WIDE COMPRESSION AND REQUIRES MONITOR STRETCHING** |
 | `sharpen=1`<br>Default: `0` | Recommended with ultrawide modes | Adds fixed 8% contrast sharpening after compression |
@@ -201,7 +243,7 @@ and perceived sharpness. Enabling `sm750hdmidrm.sharpen=1` is recommended.
 
 Both wide modes can apply a small fixed 8% contrast sharpen after compression.
 It restores some edge definition lost to filtering; it does not recreate
-discarded pixels. The dither and green correction are applied during the final
+discarded pixels. The dither and colour adjustment are applied during the final
 RGB565 conversion before the 2048-wide scanout is uploaded.
 
 This tested profile enables the driver mode catalogue and wide scaling:
@@ -211,7 +253,7 @@ This tested profile enables the driver mode catalogue and wide scaling:
 > DESTABILIZE THE DISPLAY OR EXCEED A GPU, TRANSMITTER OR MONITOR LIMIT.**
 
 ```text
-sm750hdmidrm.edid_only=0 sm750hdmidrm.softscale_wide=1 sm750hdmidrm.sharpen=1 sm750hdmidrm.scanout_format=rgb565-bbdither sm750hdmidrm.enable_dma=1
+sm750hdmidrm.edid_only=0 sm750hdmidrm.softscale_wide=1 sm750hdmidrm.sharpen=1 sm750hdmidrm.scanout_format=rgb565-bbdither
 ```
 
 Some catalogue refresh rates run the SM750 DVO path or the monitor outside
@@ -222,44 +264,9 @@ cable, KVM, or adapter will accept it. See
 ## Custom desktop dither
 
 `rgb565-bbdither` uses an 8x8 ordered dither conceived and tuned by KodeMunkie
-specifically for desktop use on this card. It includes an adjustable
-green-channel correction and anchors the pattern to screen coordinates, so
-small updates do not make the pattern crawl or leave mismatched patches.
-
-## Screenshots
-
-The three images below visualise the complete ultrawide conversion process.
-Click any preview to open the original image. The logical desktop and physical
-photo are shown at 50% page width. The compressed preview is shown at 41.56%,
-preserving the `2048 / 2464` width reduction instead of stretching both digital
-stages to the same preview width.
-
-### 1. Logical desktop
-
-<a href="docs/images/desktop-2464x1080-logical.png"><img src="docs/images/desktop-2464x1080-logical.png" alt="Original 2464x1080 logical desktop" width="50%"></a>
-
-The driver receives this original `2464x1080` logical desktop.
-
-### 2. Compressed HDMI scanout
-
-<a href="docs/images/desktop-2048x1080-scanout.png"><img src="docs/images/desktop-2048x1080-scanout.png" alt="The 2464x1080 desktop compressed to the SM750's 2048x1080 hardware scanout" width="41.56%"></a>
-
-The image above deliberately looks horizontally squashed. It reproduces the
-`2048x1080` HDMI scanout generated by compressing the `2464x1080` logical
-desktop to the SM750's hardware-width limit.
-
-### 3. Physical monitor result
-
-<a href="docs/images/desktop-2560x1080-physical.jpg"><img src="docs/images/desktop-2560x1080-physical.jpg" alt="The monitor stretching the SM750 scanout across its physical ultrawide panel" width="50%"></a>
-
-The photographed result fills the monitor's `2560x1080` physical pixels at
-75 Hz, using the driver's 16-bit `rgb565-bbdither` dithered scanout.
-
-The monitor's **FULL WIDESCREEN STRETCH** option expands that signal across its
-physical `2560x1080` panel. The complete path is therefore:
-
-*Logical desktop -> SM750 hardware scanout -> physical panel, stretched by the
-monitor.*
+specifically for desktop use on this card. Red, green and blue can each be
+[turned down](#normal-use) to correct a colour tint. The pattern is anchored to
+screen coordinates, so small updates do not make the pattern crawl or leave mismatched patches.
 
 ## Performance tuning
 
@@ -285,6 +292,20 @@ export LP_NUM_THREADS=4
 
 This applies to every software-rendered OpenGL program in the session. Try 2 or
 8 if 4 is worse, or delete the line to undo it.
+
+### Avoid holding the CPU at its lowest speed
+
+The driver uses the CPU to prepare and send the picture, so CPU speed matters. On
+the tested board, a full-screen update took about 55 ms at normal speed and 104 ms
+with the CPU held at 1.2 GHz. With some CPU drivers, the `powersave` governor does
+this. To see which governor is in use:
+
+```sh
+cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor
+```
+
+If it says `powersave` and the desktop feels slow, try `ondemand` or `schedutil` if
+your system offers them. They save power when idle but speed up under load.
 
 ### Let full-screen windows skip the compositor
 
@@ -346,9 +367,18 @@ See [motion reuse](docs/MOTION-REUSE.md) for details.
 
 ### DMA and interrupts
 
-DMA saves CPU time only if the card can interrupt the CPU when a transfer ends.
-Otherwise the driver has to poll, which keeps a CPU core busy during transfers.
-The driver tests this each time it loads:
+DMA is off by default because the CPU was faster on the tested board. A full
+2048x1080 frame took about 55 ms with the CPU and 90 ms with DMA. Dragging
+windows and moving the pointer were about the same either way. See
+[why these defaults were chosen](docs/RELEASE-NOTES.md#why-these-defaults).
+
+DMA may still help on a slow CPU, or one held at a low speed to save power, but
+this has not been tested. To try it, add `sm750hdmidrm.enable_dma=1` to the kernel
+command line.
+
+DMA saves the most CPU time if the card can interrupt the CPU when a transfer
+ends. Otherwise the driver has to check repeatedly, which keeps a CPU core busy
+during transfers. With DMA enabled, the driver tests this each time it loads:
 
 ```sh
 journalctl -k -b | grep -E 'DMA1|upload rates'
@@ -358,11 +388,23 @@ journalctl -k -b | grep -E 'DMA1|upload rates'
   than 2048 pixels also use DMA if a short off-screen test finds it at least as
   fast as CPU uploads.
 - `DMA1 IRQ was not delivered`: the driver polls at 2048-wide output and uses CPU
-  uploads at narrower widths. If 2048-wide output feels sluggish, try
-  `sm750hdmidrm.enable_dma=0`.
+  uploads at narrower widths. This is what happens on the tested board.
 
 On the tested board the card raises its interrupt, but neither INTx nor MSI
 reaches the CPU. The cause is unknown and may depend on the motherboard.
+
+### Hardware cursor
+
+Most graphics cards draw the mouse pointer separately, on top of the desktop.
+This card can too, but it does not currently work with this driver. The driver
+tells Linux that the smallest image it accepts is 320x200, so Linux rejects the
+64x64 pointer image. Desktops then draw the pointer as part of the screen, so
+each movement is another screen update.
+
+`disable_hardware_cursor=1` therefore makes no visible difference at present.
+A working hardware cursor could move without waiting for screen updates, but it
+can only use three colours and has never been tested on real hardware. It has
+therefore been left as it is for 1.0.0.
 
 ## Troubleshooting
 
@@ -406,7 +448,7 @@ independently guarantee every implementation detail. The source is published
 for review and improvement, not as a claim of upstream kernel quality. Expert
 review is welcome.
 
-**YOU USE THIS EXPERIMENTAL DRIVER AND EVERY NON-EDID OR ABOVE-SPECIFICATION
+**YOU USE THIS DRIVER AND EVERY NON-EDID OR ABOVE-SPECIFICATION
 MODE ENTIRELY AT YOUR OWN RISK. YOU ARE RESPONSIBLE FOR RECOVERY ACCESS,
 BACKUPS, MODE SELECTION AND HARDWARE COMPATIBILITY. THE AUTHORS AND
 CONTRIBUTORS ARE NOT RESPONSIBLE FOR LOSS OF DISPLAY, DATA, TIME, HARDWARE,

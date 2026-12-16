@@ -116,6 +116,11 @@ for parameter in edid_only softscale_wide sharpen \
 		exit 1
 	}
 done
+grep -F 'drm->mode_config.fb_modifiers_not_supported = true;' "$source_file" \
+	>/dev/null || {
+	echo "Framebuffer modifiers are advertised; KWin cannot create buffers" >&2
+	exit 1
+}
 grep -F 'module_param(preferred_width, uint, 0444);' "$source_file" >/dev/null
 grep -F 'module_param(preferred_height, uint, 0444);' "$source_file" >/dev/null
 grep -F 'module_param(preferred_refresh, uint, 0444);' "$source_file" >/dev/null

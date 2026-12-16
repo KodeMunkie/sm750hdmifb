@@ -5,25 +5,28 @@ Most parameters are read when `sm750hdmidrm` loads. Entries explicitly marked
 writable can also be changed through the module parameter files in sysfs.
 Use `sm750hdmidrm.name=value` on the kernel command line or an `options
 sm750hdmidrm ...` line in `/etc/modprobe.d/`. Runtime parameters override
-build-time defaults.
+build-time defaults. The release notes explain
+[why these defaults were chosen](RELEASE-NOTES.md#why-these-defaults).
 
 ## Everyday options
 
 | Parameter | Default | Purpose |
 |---|---:|---|
 | `scanout_format` | `rgb565-bbdither` | `xrgb8888`, `rgb565`, or dithered `rgb565-bbdither`. The deprecated `rgb565-dither` alias remains accepted. |
-| `dither_green_gain` | `94` | Green-channel gain from 0 to 100 for `rgb565-bbdither`. |
+| `dither_red_gain` | `100` | Percentage of red to keep, from 0 to 100, for `rgb565-bbdither`. |
+| `dither_green_gain` | `100` | Percentage of green to keep, from 0 to 100, for `rgb565-bbdither`. The default was 94 before 1.0.0. |
+| `dither_blue_gain` | `100` | Percentage of blue to keep, from 0 to 100, for `rgb565-bbdither`. |
 | `edid_only` | `1` | Use valid EDID modes instead of the driver catalogue. |
 | `softscale_wide` | `0` | Add logical 2464/2560x1080 modes when `edid_only=0`. |
 | `sharpen` | `0` | Apply fixed 8% sharpening after horizontal soft scaling. |
-| `disable_hardware_cursor` | `0` | Set to `1` to use a software-rendered cursor instead of the 64x64 hardware plane. |
+| `disable_hardware_cursor` | `0` | Set to `1` to remove the 64x64 hardware cursor plane. The plane does not currently work, so the pointer is drawn in software either way. |
 | `motion_reuse` | `1` | Writable through sysfs. Approximate verified movement using internal VRAM copies, followed by exact refinement after 150 ms of no successful motion copy. Has no effect without RGB565, async updates and a backbuffer; see [motion reuse](MOTION-REUSE.md). |
 | `async_updates` | `1` | Copy reported changed regions into a latest-frame mailbox and perform scaling, dithering and VRAM upload on a dedicated worker. Set to `0` to restore synchronous updates for diagnosis. |
-| `enable_dma` | `1` | Upload complete 2048-wide rows in batches through DMA1. Narrower rows use the CPU unless DMA interrupts arrive and DMA is at least as fast. Set to `0` to force write-combined CPU uploads. |
-| `dma_batch_rows` | `16` | Writable through sysfs. Sampled once per update, clamped to 1–128 rows. Two staging buffers reserve 512 KiB each to support runtime comparisons. |
+| `enable_dma` | `0` | By default, uploads use write-combined CPU copies. Set to `1` to upload complete 2048-wide rows in batches through DMA1, which was slower for full-screen updates on the tested board. Narrower rows still use the CPU unless DMA interrupts arrive and DMA is at least as fast. |
+| `dma_batch_rows` | `16` | Only used with `enable_dma=1`. Writable through sysfs. Sampled once per update, clamped to 1–128 rows. Two staging buffers reserve 512 KiB each to support runtime comparisons. |
 | `staging_timing` | `0` | Writable through sysfs. Log full-frame conversion/upload time and subsequent flip wait separately. Enable only during measurement. |
 | `disable_dma` | `0` | Deprecated safety veto. If set, CPU uploads are forced even when `enable_dma=1`. |
-| `backbuffer_staging` | `1` | Render an exact full-frame update into off-screen VRAM, then present it with the display controller's vblank-synchronised address flip. It is automatically unavailable when two scanout buffers do not fit. |
+| `backbuffer_staging` | `1` | Render an exact full-frame update into off-screen VRAM, then present it with the display controller's vblank-synchronised address flip. If at most an eighth of the rows really changed, only the changes are sent, straight to the visible buffer. It is automatically unavailable when two scanout buffers do not fit. |
 | `triple_buffer` | `1` | Writable through sysfs; takes effect on the next complete frame. Prepare that frame in a third buffer while the previous one waits for vblank. May raise the full-screen update rate, at the cost of up to one refresh of delay under constant load. Set to `0` to wait for each frame to appear before starting the next. Has no effect when three buffers do not fit or `async_updates=0`. |
 | `shadow_dma_min_bytes` | `4096` | Smallest aligned upload span sent through DMA1. The one-RGB565-scanline default avoids DMA setup overhead for small interactive updates. Valid range is checked at probe. |
 | `preferred_width` | `0` | Preferred exposed mode width; use with height and refresh. |
@@ -70,7 +73,7 @@ make \
   SM750_DRM_DEFAULT_SOFTSCALE_WIDE=0 \
   SM750_DRM_DEFAULT_SHARPEN=0 \
   SM750_DRM_DEFAULT_DISABLE_HARDWARE_CURSOR=0 \
-  SM750_DRM_DEFAULT_ENABLE_DMA=1 \
+  SM750_DRM_DEFAULT_ENABLE_DMA=0 \
   SM750_DRM_DEFAULT_ASYNC_UPDATES=1 \
   SM750_DRM_DEFAULT_MOTION_REUSE=1
 ```

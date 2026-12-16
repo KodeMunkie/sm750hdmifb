@@ -5,7 +5,7 @@ set -euo pipefail
 readonly project_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 readonly package=sm750hdmifb
 readonly module=sm750hdmidrm
-readonly version=0.6.0
+readonly version=1.0.0
 readonly arch=all
 readonly build_root="${project_dir}/build/package/${package}_${version}_${arch}"
 readonly dist_dir="${project_dir}/dist"
@@ -69,11 +69,11 @@ Depends: dkms, make, gcc
 Provides: sm750hdmi-dkms
 Conflicts: sm750hdmi-dkms, sm750hdmidrm-xrgb8888-dkms, sm750hdmidrm-rgb565-dither-dkms
 Replaces: sm750hdmi-dkms, sm750hdmidrm-xrgb8888-dkms, sm750hdmidrm-rgb565-dither-dkms
-Description: Experimental DRM/KMS driver for SM750G10 HDMI cards
+Description: DRM/KMS driver for SM750G10 HDMI cards
  Out-of-tree DRM driver for SE-DP750A-HDMI boards using an SM750G10 and
  external SiI9024A HDMI transmitter. Includes EDID, atomic modesetting,
- RGB565 dither, wide softscaling, coalesced shadow updates, hardware cursor,
- DMA shadow uploads, triple buffering and motion reuse.
+ RGB565 dither, wide softscaling, coalesced shadow updates, triple buffering,
+ motion reuse and optional DMA shadow uploads.
 EOF
 
 printf '/etc/modprobe.d/%s.conf\n/etc/modules-load.d/%s.conf\n' \

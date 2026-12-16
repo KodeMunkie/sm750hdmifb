@@ -4,6 +4,9 @@ Build with `make check staging-benchmark` and load the candidate module after a
 normal desktop logout. Only the current kernel needs to change. The default is
 sixteen rows, with two coherent buffers each reserving room for 128 rows.
 
+DMA is off by default, so load the module with `enable_dma=1` to compare batch
+sizes. With DMA off, the same script times CPU uploads in four phases instead.
+
 From a graphical desktop terminal in the repository root run:
 
 ```sh
@@ -13,8 +16,14 @@ pkexec /bin/bash tools/benchmark-staging.sh "$DISPLAY" "$HOME/.Xauthority"
 The ordinary X11 window requests fullscreen through the window manager. It
 alternates the same two checkerboard images 44 times per phase, paced at 250 ms.
 Press any key in that window to abort. The fourteen phases compare 4, 8, 16, 32,
-64, 96 and 128 rows, then repeat in reverse to reduce ordering effects. Allow about three minutes and
-leave the benchmark window visible. The script restores sixteen rows on exit.
+64, 96 and 128 rows, then repeat in reverse to reduce ordering effects. Allow
+about three and a half minutes and leave the benchmark window visible.
+
+The script turns motion reuse off and runs the CPU at full speed while it works,
+then restores your settings. It stops if something else changes the CPU governor.
+
+To compare DMA with the CPU, run it once with each setting, then give both capture
+directories to `tools/staging-results.py`.
 
 `upload_us` measures conversion, snapshot updates, CPU staging copies, DMA
 submission and completion, starting before conversion and ending after the
@@ -38,6 +47,11 @@ including the 2464/2560 logical softscale modes. The analyser checks that each
 frame's batch count matches the selected size, including its shorter final
 batch. Other scanout widths can bypass row batching and will be rejected.
 
-The default is 16 rows, matching the observed higher frame rate. In the expanded
-capture, mean upload plus flip time was 96.465 ms at 16 rows versus 96.530 ms
-at eight rows. This is a small difference; upload time alone favoured eight.
+## Results
+
+The 1.0.0 results and the reasons for the defaults are in the
+[release notes](RELEASE-NOTES.md#why-these-defaults). Sizes from 16 to 64 rows were
+effectively tied at about 90 ms, against 54.6 ms for CPU uploads.
+
+Earlier versions were timed without recording the CPU speed. In those runs, mean
+upload plus flip time was 96.465 ms at 16 rows and 96.530 ms at eight.

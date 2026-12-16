@@ -7,13 +7,16 @@
 #include <stdint.h>
 
 struct sm750_bbdither_rgb565 {
-	uint8_t quantise5[64][256];
+	uint8_t quantise5_red[64][256];
 	uint8_t quantise6_green[64][256];
+	uint8_t quantise5_blue[64][256];
 };
 
-/* green_gain_percent is 94 for the validated SM750 daily profile. */
+/* Gains are percentages from 0 to 100; 100 leaves a channel unchanged. */
 int sm750_bbdither_rgb565_init(struct sm750_bbdither_rgb565 *ctx,
-			   unsigned int green_gain_percent);
+			   unsigned int red_gain_percent,
+			   unsigned int green_gain_percent,
+			   unsigned int blue_gain_percent);
 
 /* Return the 0..63 rank at an absolute screen coordinate. */
 unsigned int sm750_bbdither_threshold(unsigned int x, unsigned int y);
