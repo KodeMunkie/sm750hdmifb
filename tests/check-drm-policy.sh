@@ -59,7 +59,7 @@ if grep -F 'DRM_MODE("1920x1080", DRM_MODE_TYPE_DRIVER, 167850' \
 fi
 grep -F 'DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_NVSYNC' "$source_file" \
 	>/dev/null
-grep -F 'drm->mode_config.prefer_shadow = 1;' "$source_file" >/dev/null
+grep -F 'drm->mode_config.prefer_shadow = !sdev->shadow_scanout;' "$source_file" >/dev/null
 for requirement in \
 	'module_param(scanout_format, charp, 0444);' \
 	'"rgb565-bbdither"' \
@@ -108,7 +108,7 @@ for requirement in \
 		exit 1
 	}
 done
-for parameter in edid_only softscale_wide sharpen double_shadow \
+for parameter in edid_only softscale_wide sharpen \
 		disable_hardware_cursor enable_dma disable_dma async_updates; do
 	grep -F "module_param($parameter, bool, 0444);" "$source_file" \
 		>/dev/null || {

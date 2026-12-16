@@ -13,6 +13,7 @@ modules.order
 /dist/
 /tests/check-vblank
 /tests/test-bbdither-rgb565
+/tests/test-motion-planner
 /tests/test-scale-optimizations
 /tools/staging-pattern
 __pycache__/

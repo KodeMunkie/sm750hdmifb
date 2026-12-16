@@ -28,6 +28,7 @@ in-tree driver.
 | `src/sm750_drm.c`, `src/sm750_drm_mode.*` | Project DRM/KMS implementation using Linux kernel APIs | GPL-2.0-only |
 | `src/sii902x.*` | Project board-specific implementation informed by public TPI documentation, Linux's GPL SiI902x bridge and hardware testing | GPL-2.0-only |
 | `src/sm750_dither.*`, `tools/bbdither-*` | Benjamin Brown's custom dither and test implementation | GPL-2.0-only |
+| `src/sm750_motion*.h`, `src/sm750_de_regs.h` | Project motion reuse; DE programming follows the GPL Linux staging SM750 acceleration sequence and the project DE experiment | GPL-2.0-only |
 | Packaging, tests and documentation | Project work | GPL-2.0-only |
 
 Relevant upstream files:

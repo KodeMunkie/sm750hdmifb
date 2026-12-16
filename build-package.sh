@@ -5,7 +5,7 @@ set -euo pipefail
 readonly project_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 readonly package=sm750hdmifb
 readonly module=sm750hdmidrm
-readonly version=0.5.9
+readonly version=0.6.0
 readonly arch=all
 readonly build_root="${project_dir}/build/package/${package}_${version}_${arch}"
 readonly dist_dir="${project_dir}/dist"
@@ -31,6 +31,9 @@ install -m 0644 "${project_dir}/src/Makefile" "${project_dir}/src/Kconfig" \
 	"${project_dir}/src/sm750_dither.c" \
 	"${project_dir}/src/sm750_dither.h" \
 	"${project_dir}/src/sm750_drm.c" \
+	"${project_dir}/src/sm750_motion.h" \
+	"${project_dir}/src/sm750_motion_impl.h" \
+	"${project_dir}/src/sm750_de_regs.h" \
 	"${project_dir}/src/sm750_drm_mode.c" \
 	"${project_dir}/src/sm750_drm_mode.h" \
 	"${build_root}/usr/src/${package}-${version}/src/"
@@ -46,6 +49,7 @@ install -m 0644 "${project_dir}/packaging/copyright" \
 	"${build_root}/usr/share/doc/${package}/copyright"
 install -m 0644 "${project_dir}/docs/RELEASE-NOTES.md" \
 	"${project_dir}/docs/TESTING.md" \
+	"${project_dir}/docs/MOTION-REUSE.md" \
 	"${build_root}/usr/share/doc/${package}/"
 install -m 0755 "${project_dir}/packaging/drm-postinst" \
 	"${build_root}/DEBIAN/postinst"
@@ -68,8 +72,8 @@ Replaces: sm750hdmi-dkms, sm750hdmidrm-xrgb8888-dkms, sm750hdmidrm-rgb565-dither
 Description: Experimental DRM/KMS driver for SM750G10 HDMI cards
  Out-of-tree DRM driver for SE-DP750A-HDMI boards using an SM750G10 and
  external SiI9024A HDMI transmitter. Includes EDID, atomic modesetting,
- RGB565 dither, wide softscaling, coalesced shadow updates, hardware cursor
- and interrupt-completed DMA shadow uploads.
+ RGB565 dither, wide softscaling, coalesced shadow updates, hardware cursor,
+ DMA shadow uploads, triple buffering and motion reuse.
 EOF
 
 printf '/etc/modprobe.d/%s.conf\n/etc/modules-load.d/%s.conf\n' \
@@ -85,6 +89,7 @@ tar -C "${project_dir}" -czf "${source_archive}" \
 	--exclude='src/modules.order' \
 	--exclude='tests/check-vblank' \
 	--exclude='tests/test-bbdither-rgb565' \
+	--exclude='tests/test-motion-planner' \
 	--exclude='tests/test-scale-optimizations' \
 	.gitignore LICENSE Makefile README.md build-package.sh dkms.conf \
 	src docs tests tools packaging .github

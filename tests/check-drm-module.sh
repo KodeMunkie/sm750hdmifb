@@ -14,7 +14,7 @@ modinfo -F parm "$module" | grep '^preferred_height:' >/dev/null
 modinfo -F parm "$module" | grep '^preferred_refresh:' >/dev/null
 modinfo -F parm "$module" | grep '^scanout_format:' >/dev/null
 modinfo -F parm "$module" | grep '^dither_green_gain:' >/dev/null
-for parameter in edid_only softscale_wide sharpen double_shadow \
+for parameter in edid_only softscale_wide sharpen \
 		disable_hardware_cursor enable_dma disable_dma async_updates; do
 	modinfo -F parm "$module" | grep "^${parameter}:" >/dev/null
 done

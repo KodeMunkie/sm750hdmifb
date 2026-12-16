@@ -1,0 +1,59 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+#ifndef SM750_DE_REGS_H
+#define SM750_DE_REGS_H
+
+/* SM750 drawing engine register block, MMIO + 0x100000. */
+#define SM750_DE_BASE                    0x100000
+#define SM750_DE_SOURCE                  0x000000
+#define SM750_DE_DESTINATION             0x000004
+#define SM750_DE_DIMENSION               0x000008
+#define SM750_DE_CONTROL                 0x00000c
+#define SM750_DE_PITCH                   0x000010
+#define SM750_DE_FOREGROUND              0x000014
+#define SM750_DE_STRETCH_FORMAT          0x00001c
+#define SM750_DE_COLOR_COMPARE           0x000020
+#define SM750_DE_COLOR_COMPARE_MASK      0x000024
+#define SM750_DE_MASKS                   0x000028
+#define SM750_DE_CLIP_TL                 0x00002c
+#define SM750_DE_CLIP_BR                 0x000030
+#define SM750_DE_WINDOW_WIDTH            0x00003c
+#define SM750_DE_WINDOW_SOURCE_BASE      0x000040
+#define SM750_DE_WINDOW_DESTINATION_BASE 0x000044
+
+#define SM750_DE_SOURCE_X_SHIFT          16
+#define SM750_DE_SOURCE_X_MASK           (0x3fffU << 16)
+#define SM750_DE_SOURCE_Y_MASK           0xffffU
+#define SM750_DE_DESTINATION_X_SHIFT     16
+#define SM750_DE_DESTINATION_X_MASK      (0x1fffU << 16)
+#define SM750_DE_DESTINATION_Y_MASK      0xffffU
+#define SM750_DE_DIMENSION_X_SHIFT       16
+#define SM750_DE_DIMENSION_X_MASK        (0x1fffU << 16)
+#define SM750_DE_DIMENSION_Y_MASK        0x1fffU
+
+#define SM750_DE_CONTROL_START           BIT(31)
+#define SM750_DE_CONTROL_DIRECTION       BIT(27)
+#define SM750_DE_CONTROL_LAST_PIXEL      BIT(21)
+#define SM750_DE_CONTROL_COMMAND_BITBLT  (0x0U << 16)
+#define SM750_DE_CONTROL_COMMAND_FILL    (0x1U << 16)
+#define SM750_DE_CONTROL_ROP_SELECT      BIT(15)
+#define SM750_DE_CONTROL_ROP_MASK        0xffU
+
+#define SM750_DE_PITCH_DST_SHIFT         16
+#define SM750_DE_PITCH_DST_MASK          (0x1fffU << 16)
+#define SM750_DE_PITCH_SRC_MASK          0x1fffU
+#define SM750_DE_WINDOW_WIDTH_DST_SHIFT  16
+#define SM750_DE_WINDOW_WIDTH_DST_MASK   (0x1fffU << 16)
+#define SM750_DE_WINDOW_WIDTH_SRC_MASK   0x1fffU
+#define SM750_DE_BASE_ADDRESS_MASK       0x03ffffffU
+
+#define SM750_DE_STRETCH_FORMAT_PIXEL_MASK (0x3U << 20)
+#define SM750_DE_STRETCH_FORMAT_PIXEL_16   (0x1U << 20)
+#define SM750_DE_STRETCH_FORMAT_PATTERN_XY BIT(30)
+#define SM750_DE_STRETCH_FORMAT_PATTERN_Y_MASK (0x7U << 27)
+#define SM750_DE_STRETCH_FORMAT_PATTERN_X_MASK (0x7U << 23)
+#define SM750_DE_STRETCH_FORMAT_ADDRESSING_MASK (0xfU << 16)
+#define SM750_DE_STRETCH_FORMAT_SOURCE_HEIGHT_MASK 0xfffU
+
+#define SM750_DE_ROP2_COPY               0x0cU
+
+#endif /* SM750_DE_REGS_H */

@@ -1,6 +1,31 @@
 <!-- SPDX-License-Identifier: GPL-2.0-only -->
 # Release notes
 
+## 0.6.0 — Triple buffering and motion reuse
+
+- Prepare the next full frame in a third buffer while the last one waits for
+  the screen refresh. `triple_buffer` is on by default and can be changed while
+  the driver is running.
+- Add motion reuse, which moves already-uploaded pixels inside the
+  card's memory when windows move or scroll, then repaints them exactly. It is
+  on by default in the RGB565 modes; see [motion reuse](MOTION-REUSE.md).
+- Always compare each update with the previous one and send only the pixels that
+  changed. This uses about 16 MiB of system memory.
+- Stop forcing Xorg's `ShadowFB` on. In the shadow scanout modes, including the
+  default, it only added an extra copy of every update. Remove
+  `Option "ShadowFB" "true"` from any Xorg configuration you wrote yourself.
+- Use the documented DMA1 interrupt bit. Interrupts still do not reach the CPU
+  on the tested board, so the driver polls there as before. If they do arrive,
+  rows narrower than 2048 pixels can also use DMA.
+- Add performance tuning advice to the README.
+
+Upgrading from 0.5.9 needs no configuration changes. On the tested board,
+1920x1080 and 2048x1080 have worked well. Update rates and CPU use have
+not been benchmarked against 0.5.9.
+
+**Kernels >= 7.1 are untested.** This release was built and checked offline
+against the kernels listed for it in [Testing and recovery](TESTING.md).
+
 ## 0.5.9 — Newer kernel support
 
 - Add compatibility with newer Linux kernel interfaces through the current

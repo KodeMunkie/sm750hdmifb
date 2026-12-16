@@ -9,7 +9,6 @@ for requirement in \
 	'u32 *shadow_source_snapshot;' \
 	'u32 shadow_source_width;' \
 	'bool shadow_source_snapshot_valid;' \
-	'module_param(double_shadow, bool, 0444);' \
 	'return drm_gem_plane_helper_prepare_fb(&pipe->plane, plane_state);' \
 	'.prepare_fb = sm750_shadow_pipe_prepare_fb,' \
 	'#define SM750_DRM_DAMAGE_SPLIT_GAP 64' \

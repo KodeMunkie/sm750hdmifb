@@ -36,7 +36,7 @@ git clone https://github.com/KodeMunkie/sm750hdmifb.git
 cd sm750hdmifb
 make check
 ./build-package.sh
-sudo apt install ./dist/sm750hdmifb_0.5.9_all.deb
+sudo apt install ./dist/sm750hdmifb_0.6.0_all.deb
 sudo reboot
 ```
 
@@ -48,15 +48,15 @@ module is `sm750hdmidrm.ko` so it cannot be confused with `sm750fb.ko`.
 
 **Kernels >= 7.1 are untested.** Offline compilation checks are available,
 but boot and runtime behavior have not been validated on those kernels.
-See the [0.5.9 release notes](docs/RELEASE-NOTES.md).
+See the [release notes](docs/RELEASE-NOTES.md).
 
 The driver is intended for **Linux 6.17 and newer**. DKMS deliberately refuses
 older kernels because the required DRM interfaces are not supported by this
 project. The source has compatibility paths for Linux 6.17 through the 6.x
 series and for Linux 7.0 onward, including the atomic transaction rename in
 7.2 and the state-creation callbacks introduced in 7.3 before removal of the
-old CRTC reset API in 7.4. The compatibility matrix covers Ubuntu 6.17 and
-7.0 headers, mainline 6.18, 7.1 and 7.2 headers, 7.3-rc3 headers, and the
+old CRTC reset API in 7.4. The 0.5.9 compatibility matrix covered Ubuntu 6.17
+and 7.0 headers, mainline 6.18, 7.1 and 7.2 headers, 7.3-rc3 headers, and the
 2026-10-28 mainline daily headers from the 7.4 merge window. All three scanout
 defaults are built; these are offline checks, not hardware boot tests.
 See [Testing and recovery](docs/TESTING.md) for the exact validation scope.
@@ -82,7 +82,11 @@ By default the driver:
 - Uses dithered 16-bit RGB565 scanout
 - Uses a hardware cursor
 - Coalesces updates on a worker
-- Uploads eight-row batches with DMA
+- Sends only the pixels that changed since the last update
+- Prepares full-screen updates off-screen with
+  [triple buffering](#triple-buffering)
+- Uploads rows in batches with DMA at 2048-wide output, and with the CPU at
+  narrower widths unless [DMA interrupts work](#dma-and-interrupts)
 - Falls back safely if DMA fails
 
 Applications still render in 32-bit colour. Immediately before upload, the
@@ -106,13 +110,14 @@ example, enter `enable_dma=0` as `sm750hdmidrm.enable_dma=0` in GRUB.
 | `scanout_format=rgb565`<br>Default: `rgb565-bbdither` | Only for plain RGB565 | Disables the dither and green correction, reducing colour quality |
 | `dither_green_gain=94`<br>Default: `94` | No need; correction is on by default | Enables the tuned green correction while dithering |
 | `dither_green_gain=100`<br>Default: `94` | To turn green correction off | Keeps the dither but may produce a greener colour balance |
-| `enable_dma=1`<br>Default: `1` | No need; DMA is on by default | Verified eight-row DMA uploads with automatic CPU fallback |
-| `enable_dma=0`<br>Default: `1` | To disable DMA | Forces CPU uploads, usually with lower update performance |
+| `enable_dma=1`<br>Default: `1` | No need; DMA is on by default | Verified batched DMA uploads with automatic CPU fallback; see [DMA and interrupts](#dma-and-interrupts) |
+| `enable_dma=0`<br>Default: `1` | To disable DMA | Forces CPU uploads. Worth trying if 2048-wide output feels sluggish |
 | `disable_hardware_cursor=1`<br>Default: `0` | For the software cursor fallback | Disables the hardware cursor and may reduce cursor responsiveness |
 | `edid_only=0`<br>Default: `1` | Required for the driver catalogue and ultrawide modes | **DANGEROUS: STOPS EDID RESTRICTING MODES AND CLOCKS THE MONITOR MAY NOT SUPPORT** |
 | `softscale_wide=1`<br>Default: `0` | Required for 2464x1080 and 2560x1080; also set `edid_only=0` | **DANGEROUS / EXPERIMENTAL: ENABLES WIDE COMPRESSION AND REQUIRES MONITOR STRETCHING** |
 | `sharpen=1`<br>Default: `0` | Recommended with ultrawide modes | Adds fixed 8% contrast sharpening after compression |
-| `double_shadow=1`<br>Default: `0` | Recommended to avoid redundant uploads | Adds source and output comparison snapshots; skips unchanged pixels but uses more system memory. This is not front/back page flipping |
+| `triple_buffer=0`<br>Default: `1` | If full-screen changes feel delayed | Waits for each full frame to appear before preparing the next; see [Triple buffering](#triple-buffering) |
+| `motion_reuse=0`<br>Default: `1` | If moving windows or scrolling look wrong | Stops moving pixels already on the card; see [Motion reuse](#motion-reuse) |
 | `async_updates=1`<br>Default: `1` | No need; enabled by default | Keeps only the latest pending update instead of queuing stale frames |
 
 Add options to the existing `GRUB_CMDLINE_LINUX_DEFAULT` value in
@@ -206,7 +211,7 @@ This tested profile enables the driver mode catalogue and wide scaling:
 > DESTABILIZE THE DISPLAY OR EXCEED A GPU, TRANSMITTER OR MONITOR LIMIT.**
 
 ```text
-sm750hdmidrm.edid_only=0 sm750hdmidrm.softscale_wide=1 sm750hdmidrm.sharpen=1 sm750hdmidrm.scanout_format=rgb565-bbdither sm750hdmidrm.double_shadow=1 sm750hdmidrm.enable_dma=1
+sm750hdmidrm.edid_only=0 sm750hdmidrm.softscale_wide=1 sm750hdmidrm.sharpen=1 sm750hdmidrm.scanout_format=rgb565-bbdither sm750hdmidrm.enable_dma=1
 ```
 
 Some catalogue refresh rates run the SM750 DVO path or the monitor outside
@@ -256,6 +261,109 @@ physical `2560x1080` panel. The complete path is therefore:
 *Logical desktop -> SM750 hardware scanout -> physical panel, stretched by the
 monitor.*
 
+## Performance tuning
+
+There is no 3D acceleration, so the CPU draws the desktop, and every changed
+pixel then crosses a PCIe 1.1 x1 link. On the tested board uploads peaked at
+about 99 MB/s, or roughly 24 complete 1920x1080 RGB565 frames per second.
+Full-screen video can therefore drop frames whatever the settings. A lower
+resolution helps most: 1280x720 needs less than half the data per frame.
+
+The desktop settings below are suggestions to try. Their effect on this card
+has not been measured.
+
+### Limit software rendering threads
+
+Compositors such as Cinnamon fall back to Mesa's llvmpipe renderer, which
+starts many threads on a CPU with many cores. They can compete with other work
+and cause stutter. To use four, add this to `~/.xsessionrc`, then log out and
+back in:
+
+```sh
+export LP_NUM_THREADS=4
+```
+
+This applies to every software-rendered OpenGL program in the session. Try 2 or
+8 if 4 is worse, or delete the line to undo it.
+
+### Let full-screen windows skip the compositor
+
+In Cinnamon this avoids compositing each frame of a full-screen video, possibly
+at the cost of tearing. It takes effect without logging out:
+
+```sh
+gsettings set org.cinnamon.muffin unredirect-fullscreen-windows true
+```
+
+Set it to `false` to undo it.
+
+### Leave Xorg's ShadowFB unset
+
+The default RGB565 modes already give Xorg a buffer in system memory, so
+`ShadowFB` only adds another copy of each update. The driver now tells Xorg
+whether it is useful, and the supplied configuration no longer forces it on.
+Remove any `Option "ShadowFB" "true"` line from your own Xorg configuration. To
+check, look for `ShadowFB: preferred NO, enabled NO`:
+
+```sh
+grep ShadowFB /var/log/Xorg.0.log
+```
+
+### Triple buffering
+
+When the whole screen changes, as in full-screen video, the driver sends a frame
+to be shown at the next refresh. Instead of waiting for that, it prepares the
+following frame in a third buffer. This is on by default. Full-screen video
+looked smoother with it on the tested board, but it has not been measured, and
+it can add up to one refresh of delay while the screen changes constantly. Switch
+it off while a video plays to compare:
+
+```sh
+echo 0 | sudo tee /sys/module/sm750hdmidrm/parameters/triple_buffer
+```
+
+Use `1` to turn it back on. To keep it off after a reboot, add
+`sm750hdmidrm.triple_buffer=0` to the kernel command line. Three RGB565 buffers
+fit in the card's 16 MiB at every supported mode; otherwise the driver keeps
+using two.
+
+### Motion reuse
+
+When a window moves or a page scrolls, most of its pixels are already in the
+card's memory. The driver moves them there instead of sending them again, which
+leaves more of the PCIe link for everything else. Moved areas can look slightly
+different until they are repainted exactly, about 150 ms after the movement
+stops. This is on by default in the RGB565 modes.
+
+It can be switched off while the driver is running:
+
+```sh
+echo 0 | sudo tee /sys/module/sm750hdmidrm/parameters/motion_reuse
+```
+
+To keep it off, add `sm750hdmidrm.motion_reuse=0` to the kernel command line.
+See [motion reuse](docs/MOTION-REUSE.md) for details.
+
+### DMA and interrupts
+
+DMA saves CPU time only if the card can interrupt the CPU when a transfer ends.
+Otherwise the driver has to poll, which keeps a CPU core busy during transfers.
+The driver tests this each time it loads:
+
+```sh
+journalctl -k -b | grep -E 'DMA1|upload rates'
+```
+
+- `interrupt-driven completion enabled`: interrupts work. Complete rows narrower
+  than 2048 pixels also use DMA if a short off-screen test finds it at least as
+  fast as CPU uploads.
+- `DMA1 IRQ was not delivered`: the driver polls at 2048-wide output and uses CPU
+  uploads at narrower widths. If 2048-wide output feels sluggish, try
+  `sm750hdmidrm.enable_dma=0`.
+
+On the tested board the card raises its interrupt, but neither INTx nor MSI
+reaches the CPU. The cause is unknown and may depend on the motherboard.
+
 ## Troubleshooting
 
 Check binding and recent driver messages:
@@ -276,6 +384,7 @@ reload guidance is in [Testing and recovery](docs/TESTING.md).
 - [Modes and clock risks](docs/MODES.md)
 - [Provenance and licensing audit](docs/PROVENANCE.md)
 - [Testing and recovery](docs/TESTING.md)
+- [Motion reuse](docs/MOTION-REUSE.md)
 - [Manual CI build](https://github.com/KodeMunkie/sm750hdmifb/actions/workflows/build.yml)
 
 The official SM750 specification is known to be wrong for at least one

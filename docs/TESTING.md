@@ -32,7 +32,17 @@ regression suite. No command above installs or loads the resulting module.
 `./build-package.sh` creates the DKMS package and source archive. Run
 `tests/audit-release.sh` afterward to produce the final audit report.
 
-### Offline build validation (2026-10-28)
+### 0.6.0 offline validation (2026-12-16)
+
+Ubuntu 6.17.0-42 and 7.0.0-42 headers were built with all three scanout
+defaults, and the full regression suite passed on both for the dithered build.
+The package build and release audit also passed. The other headers in the 0.5.9
+matrix below were not rebuilt for this release.
+
+On hardware, the new features have been used on Linux 6.17 at 1920x1080 and
+2048x1080. They have not been run on 7.0.
+
+### 0.5.9 offline validation (2026-10-28)
 
 **Kernels >= 7.1 are untested.** The results below cover offline compilation
 and regression checks, not boot or runtime validation on those kernels.
@@ -54,6 +64,21 @@ tagged. It exercises the merged 7.4 DRM changes, but is not a final 7.4 release.
 Repeat the matrix when 7.4-rc1 and final 7.4 headers become available. These
 checks do not establish display, DMA, suspend or hotplug behavior on hardware;
 that still needs the hardware verification below.
+
+## Motion reuse checks
+
+The offline suite includes a source-pixel motion planner and executes the actual
+motion worker against simulated framebuffer memory and time. Cases cover
+settling without new application damage, runtime disable, generations arriving
+mid-update, snapshot ownership, copy/flip failures and shutdown. A separate
+register model executes the actual private DE programming and offscreen check,
+including edge-pixel corruption and reset failure. Address/undefined-behavior
+sanitizers cover both executable models. Run them outside a tracing sandbox
+when its restrictions prevent LeakSanitizer from inspecting threads.
+
+These are correctness tests, not GPU benchmarks. No test loads a module or
+manipulates the active desktop. See [motion reuse](MOTION-REUSE.md) for how
+it works and how to turn it off.
 
 ## Hardware verification
 

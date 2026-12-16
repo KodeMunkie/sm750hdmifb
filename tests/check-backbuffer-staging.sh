@@ -29,7 +29,9 @@ for requirement in \
 	}
 done
 
-present_body=$(sed -n '/static bool sm750_present_staged_frame(/,/^}/p' \
+present_body=$(sed -n \
+	-e '/static void sm750_flip_failed(/,/^}/p' \
+	-e '/static bool sm750_present_staged_frame(/,/^}/p' \
 	"$source_file")
 for requirement in \
 	'sdev->backbuffer_ready = false;' \
@@ -53,6 +55,19 @@ test "$(grep -Fc 'sm750_shadow_finish_uploads(sdev);' <<<"$async_body")" -ge 2 |
 	echo "Asynchronous flip timeout recovery is not drained" >&2
 	exit 1
 }
+
+# A frame may be queued only when the spare buffer exists, and a queued flip
+# that never completes must be noticed before the next update is drawn.
+for requirement in \
+	'module_param(triple_buffer, bool, 0644);' \
+	'bool queue = READ_ONCE(triple_buffer) && sdev->spare_available;' \
+	'3ULL * sdev->backbuffer_offset <= sdev->cursor_offset' \
+	'if (!sm750_flip_settle(sdev)) {'; do
+	grep -F "$requirement" "$source_file" >/dev/null || {
+		echo "Missing triple buffering requirement: $requirement" >&2
+		exit 1
+	}
+done
 
 enable_body=$(sed -n '/static void sm750_pipe_enable(/,/^}/p' "$source_file")
 for requirement in \
