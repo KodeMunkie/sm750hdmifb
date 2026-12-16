@@ -32,6 +32,17 @@ regression suite. No command above installs or loads the resulting module.
 `./build-package.sh` creates the DKMS package and source archive. Run
 `tests/audit-release.sh` afterward to produce the final audit report.
 
+### 1.0.0 offline validation (2026-12-16)
+
+Ubuntu 6.17.0-42 headers were built with all three scanout defaults. The full
+regression suite, the package build and the release audit passed. Other kernels
+were not rebuilt for this release.
+
+On hardware, 1.0.0 has been run on Linux 6.17 at 2464x1080 with DMA on and off,
+including timed window dragging and pointer movement.
+The KDE Wayland fix and the separate red and blue adjustment have not been tested
+on hardware.
+
 ### 0.6.0 offline validation (2026-12-16)
 
 Ubuntu 6.17.0-42 and 7.0.0-42 headers were built with all three scanout

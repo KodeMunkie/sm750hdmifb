@@ -8,7 +8,7 @@ source_file=$project_dir/src/sm750_drm.c
 for requirement in \
 	'module_param(enable_dma, bool, 0444);' \
 	'module_param(disable_dma, bool, 0444);' \
-	'#define SM750_DRM_DEFAULT_ENABLE_DMA 1' \
+	'#define SM750_DRM_DEFAULT_ENABLE_DMA 0' \
 	'static unsigned int shadow_dma_min_bytes = 4096;' \
 	'dma_set_mask_and_coherent(&sdev->pdev->dev, DMA_BIT_MASK(31))' \
 	'dmam_alloc_coherent(' \
@@ -53,6 +53,13 @@ for requirement in \
 		exit 1
 	}
 done
+
+# DKMS builds take the default from the Makefile, so it must agree.
+grep -F '$(or $(SM750_DRM_DEFAULT_ENABLE_DMA),0)' \
+	"$project_dir/src/Makefile" >/dev/null || {
+	echo "The Makefile does not leave DMA off by default" >&2
+	exit 1
+}
 
 start_body=$(sed -n '/static int sm750_dma_start(/,/^}/p' "$source_file")
 for requirement in 'poke32(PCI_MASTER_BASE' 'poke32(DMA_1_SOURCE' \

@@ -97,8 +97,9 @@ visible lag; RGB565 halves that device-bound traffic.
 
 KodeMunkie's custom 8x8 ordered dither preserves apparent gradients and
 colour detail during quantization. Its screen-anchored pattern remains stable
-across partial updates, and its default 94% green gain corrects the visibly
-strong green channel of raw RGB565 on the tested output. For ultrawide modes,
+across partial updates. Red, green and blue can each be reduced to correct a
+colour tint; on the tested output, `dither_green_gain=94` offset a visibly
+strong green channel. For ultrawide modes,
 the optional fixed 8% horizontal sharpen runs after scaling and before dithered
 conversion, adding a small amount of edge contrast to offset scaling softness.
 

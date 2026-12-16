@@ -46,9 +46,11 @@ static int test_lookup_tables(void)
 	struct sm750_bbdither_rgb565 ctx;
 	unsigned int threshold;
 
-	CHECK(sm750_bbdither_rgb565_init(NULL, 100));
-	CHECK(sm750_bbdither_rgb565_init(&ctx, 101));
-	CHECK(!sm750_bbdither_rgb565_init(&ctx, 100));
+	CHECK(sm750_bbdither_rgb565_init(NULL, 100, 100, 100));
+	CHECK(sm750_bbdither_rgb565_init(&ctx, 101, 100, 100));
+	CHECK(sm750_bbdither_rgb565_init(&ctx, 100, 101, 100));
+	CHECK(sm750_bbdither_rgb565_init(&ctx, 100, 100, 101));
+	CHECK(!sm750_bbdither_rgb565_init(&ctx, 100, 100, 100));
 	for (threshold = 0; threshold < 64; threshold++) {
 		unsigned int value;
 
@@ -63,7 +65,8 @@ static int test_lookup_tables(void)
 				q5++;
 			if ((scaled6 % 255) * 128 > midpoint && q6 < 63)
 				q6++;
-			CHECK(ctx.quantise5[threshold][value] == q5);
+			CHECK(ctx.quantise5_red[threshold][value] == q5);
+			CHECK(ctx.quantise5_blue[threshold][value] == q5);
 			CHECK(ctx.quantise6_green[threshold][value] == q6);
 		}
 	}
@@ -77,7 +80,7 @@ static int test_endpoints_and_neutrals(void)
 	uint16_t output[64];
 	unsigned int value;
 
-	CHECK(!sm750_bbdither_rgb565_init(&ctx, 100));
+	CHECK(!sm750_bbdither_rgb565_init(&ctx, 100, 100, 100));
 	memset(source, 0, sizeof(source));
 	sm750_bbdither_xrgb8888_to_rgb565(&ctx, output, 8, source, 8,
 					0, 0, 8, 8);
@@ -109,22 +112,38 @@ static int test_endpoints_and_neutrals(void)
 	return EXIT_SUCCESS;
 }
 
-static int test_green_gain_direction(void)
+/* Lowering one gain must darken that channel and leave the others alone. */
+static int test_gains_are_independent(void)
 {
 	struct sm750_bbdither_rgb565 full, reduced;
-	unsigned int threshold, value, lower = 0;
+	unsigned int channel;
 
-	CHECK(!sm750_bbdither_rgb565_init(&full, 100));
-	CHECK(!sm750_bbdither_rgb565_init(&reduced, 94));
-	for (threshold = 0; threshold < 64; threshold++)
-		for (value = 0; value < 256; value++) {
-			CHECK(reduced.quantise6_green[threshold][value] <=
-			      full.quantise6_green[threshold][value]);
-			if (reduced.quantise6_green[threshold][value] <
-			    full.quantise6_green[threshold][value])
-				lower++;
-		}
-	CHECK(lower > 0);
+	CHECK(!sm750_bbdither_rgb565_init(&full, 100, 100, 100));
+	for (channel = 0; channel < 3; channel++) {
+		unsigned int threshold, value, lower[3] = { 0 };
+
+		CHECK(!sm750_bbdither_rgb565_init(&reduced,
+			channel == 0 ? 94 : 100, channel == 1 ? 94 : 100,
+			channel == 2 ? 94 : 100));
+		for (threshold = 0; threshold < 64; threshold++)
+			for (value = 0; value < 256; value++) {
+				CHECK(reduced.quantise5_red[threshold][value] <=
+				      full.quantise5_red[threshold][value]);
+				CHECK(reduced.quantise6_green[threshold][value] <=
+				      full.quantise6_green[threshold][value]);
+				CHECK(reduced.quantise5_blue[threshold][value] <=
+				      full.quantise5_blue[threshold][value]);
+				lower[0] += reduced.quantise5_red[threshold][value] <
+					full.quantise5_red[threshold][value];
+				lower[1] += reduced.quantise6_green[threshold][value] <
+					full.quantise6_green[threshold][value];
+				lower[2] += reduced.quantise5_blue[threshold][value] <
+					full.quantise5_blue[threshold][value];
+			}
+		CHECK((lower[0] > 0) == (channel == 0));
+		CHECK((lower[1] > 0) == (channel == 1));
+		CHECK((lower[2] > 0) == (channel == 2));
+	}
 	return EXIT_SUCCESS;
 }
 
@@ -136,7 +155,7 @@ static int test_damage_phase(void)
 	uint16_t full[WIDTH * HEIGHT], crop[5 * 4];
 	unsigned int x, y;
 
-	CHECK(!sm750_bbdither_rgb565_init(&ctx, 95));
+	CHECK(!sm750_bbdither_rgb565_init(&ctx, 97, 95, 93));
 	for (y = 0; y < HEIGHT; y++)
 		for (x = 0; x < WIDTH; x++)
 			source[y * WIDTH + x] =
@@ -157,7 +176,7 @@ static int test_damage_phase(void)
 int main(void)
 {
 	if (test_matrix() || test_lookup_tables() ||
-	    test_endpoints_and_neutrals() || test_green_gain_direction() ||
+	    test_endpoints_and_neutrals() || test_gains_are_independent() ||
 	    test_damage_phase())
 		return EXIT_FAILURE;
 	puts("bbdither RGB565 checks passed");

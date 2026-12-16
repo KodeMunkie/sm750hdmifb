@@ -200,7 +200,9 @@ static bool sm750_flip_settle(struct sm750_drm_device *s) {
     return false;
 }
 static bool sm750_begin_staged_frame(struct sm750_drm_device *s,
-        const struct drm_rect *r, unsigned int n) { (void)s; (void)r; (void)n; return false; }
+        const struct drm_rect *r, unsigned int n, bool async) {
+    (void)s; (void)r; (void)n; assert(async); return false;
+}
 static void sm750_damage_add_bounded(struct drm_rect *r, unsigned int *n, const struct drm_rect *full) {
     r[0] = *full; *n = 1;
 }

@@ -17,35 +17,40 @@ static const uint8_t bbdither8[64] = {
 	26,63,23,51,19,62,15,55, 47,13,38, 0,44,29,34, 1,
 };
 
+static uint8_t quantise(unsigned int value, unsigned int max_level,
+			unsigned int gain_percent, unsigned int threshold)
+{
+	unsigned int divisor = 255 * 100;
+	unsigned int scaled = value * max_level * gain_percent;
+	unsigned int level = scaled / divisor;
+
+	if ((scaled % divisor) * 128 > (2 * threshold + 1) * divisor &&
+	    level < max_level)
+		level++;
+	return (uint8_t)level;
+}
+
 int sm750_bbdither_rgb565_init(struct sm750_bbdither_rgb565 *ctx,
-			   unsigned int green_gain_percent)
+			   unsigned int red_gain_percent,
+			   unsigned int green_gain_percent,
+			   unsigned int blue_gain_percent)
 {
 	unsigned int threshold;
 
-	if (!ctx || green_gain_percent > 100)
+	if (!ctx || red_gain_percent > 100 || green_gain_percent > 100 ||
+	    blue_gain_percent > 100)
 		return -1;
 
 	for (threshold = 0; threshold < 64; threshold++) {
 		unsigned int value;
 
 		for (value = 0; value < 256; value++) {
-			unsigned int divisor6 = 255 * 100;
-			unsigned int scaled5 = value * 31;
-			unsigned int scaled6 = value * 63 * green_gain_percent;
-			unsigned int q5 = scaled5 / 255;
-			unsigned int q6 = scaled6 / divisor6;
-			unsigned int rem5 = scaled5 % 255;
-			unsigned int rem6 = scaled6 % divisor6;
-			unsigned int midpoint5 = (2 * threshold + 1) * 255;
-			unsigned int midpoint6 =
-				(2 * threshold + 1) * divisor6;
-
-			if (rem5 * 128 > midpoint5 && q5 < 31)
-				q5++;
-			if (rem6 * 128 > midpoint6 && q6 < 63)
-				q6++;
-			ctx->quantise5[threshold][value] = (uint8_t)q5;
-			ctx->quantise6_green[threshold][value] = (uint8_t)q6;
+			ctx->quantise5_red[threshold][value] =
+				quantise(value, 31, red_gain_percent, threshold);
+			ctx->quantise6_green[threshold][value] =
+				quantise(value, 63, green_gain_percent, threshold);
+			ctx->quantise5_blue[threshold][value] =
+				quantise(value, 31, blue_gain_percent, threshold);
 		}
 	}
 	return 0;
@@ -73,11 +78,11 @@ void sm750_bbdither_xrgb8888_to_rgb565(
 			uint32_t pixel = src[x];
 			unsigned int threshold = matrix[(x_origin + x) & 7U];
 			unsigned int red =
-				ctx->quantise5[threshold][(pixel >> 16) & 0xffU];
+				ctx->quantise5_red[threshold][(pixel >> 16) & 0xffU];
 			unsigned int green =
 				ctx->quantise6_green[threshold][(pixel >> 8) & 0xffU];
 			unsigned int blue =
-				ctx->quantise5[threshold][pixel & 0xffU];
+				ctx->quantise5_blue[threshold][pixel & 0xffU];
 			dst[x] = (uint16_t)((red << 11) | (green << 5) | blue);
 		}
 		src += src_stride;

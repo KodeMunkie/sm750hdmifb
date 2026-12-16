@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Ensure incomplete, partial-DMA and failed-flip runs cannot win a comparison."""
+"""Ensure incomplete, partial-DMA, mixed and failed-flip runs cannot win a comparison."""
 import pathlib
 import subprocess
 import tempfile
@@ -37,6 +37,27 @@ class ResultsTest(unittest.TestCase):
 
     def test_incomplete_dma_frame(self):
         self.assertNotEqual(self.run_fixture(partial=True).returncode, 0)
+
+    def run_cpu_fixture(self, dma_bytes=0, phases=4):
+        with tempfile.TemporaryDirectory() as folder:
+            line = ('staging-bench rows=16 frame_bytes=4423680 '
+                    f'dma_bytes={dma_bytes} batches=0 upload_us=30000 '
+                    'flip_us=1000 ok=1\n')
+            for phase in range(1, phases + 1):
+                pathlib.Path(folder, f'phase-{phase}-cpu.log').write_text(line * 40)
+            return subprocess.run(['python3', str(analyser), folder],
+                                  capture_output=True, text=True)
+
+    def test_cpu_capture(self):
+        result = self.run_cpu_fixture()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('30.000', result.stdout)
+
+    def test_cpu_capture_rejects_dma_frames(self):
+        self.assertNotEqual(self.run_cpu_fixture(dma_bytes=4096).returncode, 0)
+
+    def test_cpu_capture_rejects_missing_phase(self):
+        self.assertNotEqual(self.run_cpu_fixture(phases=3).returncode, 0)
 
 
 if __name__ == '__main__':

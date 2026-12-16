@@ -36,7 +36,7 @@ specification suggests it is redundant.
 | Display paths | Dual DAC/DVO and independent display layers | Uses the primary panel/DVO controller and one HDMI connector. |
 | 2D engine | 128-bit BitBLT/ROP3, colour expansion and lines | Not exposed as Xorg acceleration; rendering uses DRM shadow buffers. |
 | DMA | On-chip DMA controller | DMA1 uploads verified shadow spans, with automatic CPU fallback. Completion uses INTx where delivered, otherwise polling; the advertised MSI sent nothing on the tested board. |
-| Cursors | Two hardware cursor layers | Exposes the primary 64x64 cursor plane with a software fallback. |
+| Cursors | Two hardware cursor layers | A 64x64 cursor plane is exposed but does not currently work, so desktops draw the pointer in software. |
 | Scaling | Hardware video/layer scaling is advertised | Ultrawide desktop compression is implemented in software before scanout. |
 
 At high resolutions, the PCIe 1.1 x1 host link is the practical update-rate
@@ -44,7 +44,7 @@ limit. XRGB8888 shadow uploads consume four bytes per physical pixel and cannot
 keep full-screen desktop updates responsive on the tested link. The default
 dithered RGB565 path reduces uploads to two bytes per physical pixel. Ultrawide
 source rows are first compressed to the 2048-pixel hardware width, optionally
-sharpened by 8%, converted with the custom dither and 94% green correction, and
+sharpened by 8%, converted with the custom dither and any colour adjustment, and
 then uploaded to scanout memory.
 
 The card's highest real hardware scanout width is 2048 pixels. The driver does

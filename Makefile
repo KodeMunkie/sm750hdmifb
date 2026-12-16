@@ -32,6 +32,7 @@ check: all tests/check-vblank tests/test-bbdither-rgb565 \
 	./tests/test-motion-planner
 	python3 tests/test-motion-runtime.py
 	python3 tests/test-motion-engine.py
+	python3 tests/test-full-frame-policy.py
 	python3 tests/test-staging-results.py
 
 check-all-kernels:

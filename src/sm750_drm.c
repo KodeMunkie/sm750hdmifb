@@ -108,6 +108,8 @@ typedef struct drm_atomic_state sm750_atomic_commit;
 #define SM750_DRM_DMA_GUARD_WORDS 4
 #define SM750_DRM_DAMAGE_SPLIT_GAP 64
 #define SM750_DRM_MAX_DAMAGE_RECTS 32
+/* Full-frame damage changing at most 1/8 of the rows is uploaded in place. */
+#define SM750_DRM_SMALL_CHANGE_DIVISOR 8
 #define SM750_DRM_MAX_ROW_RUNS 8
 #define SM750_DRM_DENSE_RUN_NUMERATOR 3
 #define SM750_DRM_DENSE_RUN_DENOMINATOR 4
@@ -174,14 +176,16 @@ MODULE_PARM_DESC(preferred_refresh, "Optional preferred mode refresh in Hz");
 #define SM750_DRM_DEFAULT_DISABLE_HARDWARE_CURSOR 0
 #endif
 #ifndef SM750_DRM_DEFAULT_ENABLE_DMA
-#define SM750_DRM_DEFAULT_ENABLE_DMA 1
+#define SM750_DRM_DEFAULT_ENABLE_DMA 0
 #endif
 #ifndef SM750_DRM_DEFAULT_ASYNC_UPDATES
 #define SM750_DRM_DEFAULT_ASYNC_UPDATES 1
 #endif
 
 static char *scanout_format = SM750_DRM_DEFAULT_SCANOUT_FORMAT;
-static unsigned int dither_green_gain = 94;
+static unsigned int dither_red_gain = 100;
+static unsigned int dither_green_gain = 100;
+static unsigned int dither_blue_gain = 100;
 static bool edid_only = SM750_DRM_DEFAULT_EDID_ONLY;
 static bool softscale_wide = SM750_DRM_DEFAULT_SOFTSCALE_WIDE;
 static bool sharpen = SM750_DRM_DEFAULT_SHARPEN;
@@ -203,7 +207,9 @@ MODULE_PARM_DESC(motion_reuse,
 	"Approximate verified motion with VRAM copies; exact after 150 ms (default on)");
 static unsigned int shadow_dma_min_bytes = 4096;
 module_param(scanout_format, charp, 0444);
+module_param(dither_red_gain, uint, 0444);
 module_param(dither_green_gain, uint, 0444);
+module_param(dither_blue_gain, uint, 0444);
 module_param(edid_only, bool, 0444);
 module_param(softscale_wide, bool, 0444);
 module_param(sharpen, bool, 0444);
@@ -224,8 +230,12 @@ MODULE_PARM_DESC(staging_timing,
 module_param(shadow_dma_min_bytes, uint, 0444);
 MODULE_PARM_DESC(scanout_format,
 	"Scanout backend: xrgb8888, rgb565, or rgb565-bbdither");
+MODULE_PARM_DESC(dither_red_gain,
+	"RGB565 bbdither red gain percentage (0-100, default 100)");
 MODULE_PARM_DESC(dither_green_gain,
-	"RGB565 bbdither green gain percentage (0-100, default 94)");
+	"RGB565 bbdither green gain percentage (0-100, default 100)");
+MODULE_PARM_DESC(dither_blue_gain,
+	"RGB565 bbdither blue gain percentage (0-100, default 100)");
 MODULE_PARM_DESC(edid_only, "Expose EDID modes instead of the driver catalogue");
 MODULE_PARM_DESC(softscale_wide,
 	"Enable logical 2464/2560x1080 modes when edid_only=0");
@@ -233,7 +243,7 @@ MODULE_PARM_DESC(sharpen, "Enable fixed 8% post-softscale sharpening");
 MODULE_PARM_DESC(disable_hardware_cursor,
 	"Disable the hardware cursor plane and use software cursor rendering");
 MODULE_PARM_DESC(enable_dma,
-	"Enable batched DMA1 shadow uploads (default enabled)");
+	"Enable batched DMA1 shadow uploads (default disabled)");
 MODULE_PARM_DESC(disable_dma,
 	"Deprecated DMA safety veto; overrides enable_dma=1");
 MODULE_PARM_DESC(async_updates,
@@ -2388,9 +2398,42 @@ static bool sm750_damage_is_full_frame(struct sm750_drm_device *sdev,
 		       rects[0].y2 >= sdev->shadow_source_height;
 }
 
+/*
+ * Desktops may report the whole screen as changed when only the pointer moved.
+ * Repainting everything then delays the next updates by a full upload, so find
+ * out how many rows really differ. This stops early when much has changed.
+ */
+static bool sm750_async_change_is_small(struct sm750_drm_device *sdev)
+{
+	unsigned int limit = sdev->shadow_source_height /
+		SM750_DRM_SMALL_CHANGE_DIVISOR;
+	unsigned int changed = 0;
+	unsigned int y;
+
+	if (!sdev->shadow_source_snapshot_valid)
+		return false;
+	for (y = 0; y < sdev->shadow_source_height; y++) {
+		size_t offset = (size_t)y * SM750_DRM_MAX_WIDTH;
+		bool differs;
+
+		mutex_lock(&sdev->async_lock);
+		if (sdev->async_stopping) {
+			mutex_unlock(&sdev->async_lock);
+			return true;
+		}
+		differs = memcmp(sdev->async_source + offset,
+				 sdev->shadow_source_snapshot + offset,
+				 sdev->shadow_source_width * sizeof(u32));
+		mutex_unlock(&sdev->async_lock);
+		if (differs && ++changed > limit)
+			return false;
+	}
+	return true;
+}
+
 static bool sm750_begin_staged_frame(struct sm750_drm_device *sdev,
 				     const struct drm_rect *rects,
-				     unsigned int count)
+				     unsigned int count, bool use_async_source)
 {
 	/* Snapshot writable controls once, before any batch becomes pending. */
 	sdev->staging_rows = clamp_t(unsigned int,
@@ -2400,6 +2443,8 @@ static bool sm750_begin_staged_frame(struct sm750_drm_device *sdev,
 	sdev->staging_measure = false;
 	if (!sdev->backbuffer_ready ||
 	    !sm750_damage_is_full_frame(sdev, rects, count))
+		return false;
+	if (use_async_source && sm750_async_change_is_small(sdev))
 		return false;
 
 	/* The inactive buffer may be stale, so a staged frame must be complete. */
@@ -2690,7 +2735,7 @@ static void sm750_async_shadow_work(struct work_struct *work)
 			mutex_unlock(&sdev->shadow_lock);
 			continue;
 		}
-		staged = sm750_begin_staged_frame(sdev, rects, count);
+		staged = sm750_begin_staged_frame(sdev, rects, count, true);
 		for (i = 0; i < count; i++)
 			sm750_shadow_source_rect_locked(sdev, NULL,
 				SM750_DRM_MAX_WIDTH * sizeof(u32), true,
@@ -3335,7 +3380,7 @@ static void sm750_pipe_update(struct drm_simple_display_pipe *pipe,
 
 			mutex_lock(&sdev->shadow_lock);
 			staged = sm750_begin_staged_frame(sdev, rects,
-							  rect_count);
+							  rect_count, false);
 			sm750_process_damage_rects(sdev, state, rects, rect_count);
 			sm750_shadow_finish_uploads(sdev);
 			if (staged && !sm750_present_staged_frame(sdev)) {
@@ -3533,6 +3578,11 @@ static int sm750_modeset_init(struct sm750_drm_device *sdev)
 		return ret;
 	drm->mode_config.funcs = sdev->shadow_scanout ?
 		&sm750_shadow_mode_config_funcs : &sm750_mode_config_funcs;
+	/*
+	 * Scanout is always linear. Without this, KWin asks for modifiers the
+	 * planes do not list and every framebuffer it creates is rejected.
+	 */
+	drm->mode_config.fb_modifiers_not_supported = true;
 	drm->mode_config.min_width = 320;
 	drm->mode_config.min_height = 200;
 	drm->mode_config.max_width = SM750_DRM_MAX_WIDTH;
@@ -3646,9 +3696,10 @@ static int sm750_pci_probe(struct pci_dev *pdev,
 			"invalid scanout_format '%s'\n", scanout_format);
 	}
 	use_shadow = use_rgb565 || softscale_wide || !disable_hardware_cursor;
-	if (use_bbdither && dither_green_gain > 100)
+	if (use_bbdither && (dither_red_gain > 100 || dither_green_gain > 100 ||
+			     dither_blue_gain > 100))
 		return dev_err_probe(&pdev->dev, -EINVAL,
-			"dither_green_gain must be between 0 and 100\n");
+			"dither_red_gain, dither_green_gain and dither_blue_gain must be between 0 and 100\n");
 	if (enable_dma && !disable_dma && use_shadow &&
 	    (shadow_dma_min_bytes < sizeof(u32) ||
 	     shadow_dma_min_bytes > SM750_DRM_DMA_STAGING_SIZE ||
@@ -3812,7 +3863,9 @@ static int sm750_pci_probe(struct pci_dev *pdev,
 				sizeof(*sdev->dither), GFP_KERNEL);
 			if (!sdev->dither)
 				return -ENOMEM;
-			ret = sm750_dither_init(sdev->dither, dither_green_gain);
+			ret = sm750_dither_init(sdev->dither, dither_red_gain,
+						dither_green_gain,
+						dither_blue_gain);
 			if (ret)
 				return ret;
 		}
